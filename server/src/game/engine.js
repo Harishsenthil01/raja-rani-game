@@ -1,0 +1,184 @@
+// Pure Raja Rani round engine. No I/O, no timers: the room manager drives it.
+//
+// Model
+//  - deck: role snapshots in priority order (deck[0] = Raja … deck[last] = Thief).
+//  - hands: userId -> deck index. Server-only, never sent whole until the round ends.
+//  - revealed: userId -> deck index, public. Invariant: revealed players hold exactly deck[0..step].
+//  - The seeker holds deck[step] and must find the holder of deck[step + 1].
+//  - The round ends when the holder of the last card (the Thief) is found.
+
+import { buildDeck } from './config.js';
+
+export class GameError extends Error {}
+
+export function shuffle(list, rng = Math.random) {
+  const a = list.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+export function dealRound({ number, playerIds, config, rng = Math.random }) {
+  const deck = buildDeck(config, playerIds.length).map((r) => ({ ...r }));
+  const order = shuffle(deck.map((_, i) => i), rng);
+  const hands = {};
+  playerIds.forEach((uid, i) => { hands[uid] = order[i]; });
+  const seekerId = playerIds.find((uid) => hands[uid] === 0);
+  return {
+    number,
+    deck,
+    seats: playerIds.slice(),
+    hands,
+    revealed: { [seekerId]: 0 }, // The first role always announces itself.
+    step: 0,
+    seekerId,
+    cleared: [],
+    misses: 0,
+    penalties: {},
+    stats: {},
+    log: [{ kind: 'deal', seekerId, role: 0, at: Date.now() }],
+    phase: 'reveal',
+    turnDeadline: null,
+  };
+}
+
+const bump = (round, uid, key) => {
+  const s = (round.stats[uid] ??= { correct: 0, wrong: 0 });
+  s[key] += 1;
+};
+
+/** Players the current seeker may accuse. */
+export function candidates(round) {
+  if (round.phase !== 'seeking') return [];
+  return round.seats.filter(
+    (uid) => uid !== round.seekerId && !(uid in round.revealed) && !round.cleared.includes(uid),
+  );
+}
+
+/** If only one candidate is left the guess is a formality; returns that player or null. */
+export function forcedCandidate(round) {
+  const c = candidates(round);
+  return c.length === 1 ? c[0] : null;
+}
+
+function holderOf(round, index) {
+  return round.seats.find((uid) => round.hands[uid] === index);
+}
+
+function advance(round, foundId) {
+  round.revealed[foundId] = round.step + 1;
+  round.step += 1;
+  round.seekerId = foundId;
+  round.cleared = [];
+  round.misses = 0;
+  if (round.step === round.deck.length - 1) {
+    round.phase = 'done';
+    round.seekerId = null;
+  }
+}
+
+/**
+ * Apply the seeker's accusation. Mutates `round` and returns the public events it produced.
+ * cause: 'player' | 'timeout' | 'forced'
+ */
+export function applyGuess(round, { seekerId, accusedId, config, rng = Math.random, cause = 'player' }) {
+  if (round.phase !== 'seeking') throw new GameError('It is not time to guess.');
+  if (seekerId !== round.seekerId) throw new GameError('It is not your turn.');
+  if (!candidates(round).includes(accusedId)) throw new GameError('You cannot pick that player.');
+
+  const step = round.step;
+  const target = step + 1;
+  const events = [];
+  const base = { seekerId, accusedId, seekerRole: step, targetRole: target, cause, at: Date.now() };
+
+  if (round.hands[accusedId] === target) {
+    bump(round, seekerId, 'correct');
+    advance(round, accusedId);
+    events.push({ kind: cause === 'forced' ? 'forced' : 'correct', ...base });
+  } else {
+    bump(round, seekerId, 'wrong');
+    round.misses += 1;
+    const rule = config.wrongGuessRule;
+    if (rule === 'swap') {
+      // The accused takes the seeker's (public) card and becomes the new seeker.
+      const accusedCard = round.hands[accusedId];
+      round.hands[accusedId] = step;
+      round.hands[seekerId] = accusedCard;
+      delete round.revealed[seekerId];
+      round.revealed[accusedId] = step;
+      round.seekerId = accusedId;
+      events.push({ kind: 'wrong', rule, ...base, newSeekerId: accusedId });
+    } else if (rule === 'reshuffle') {
+      const hidden = round.seats.filter((uid) => !(uid in round.revealed));
+      const cards = shuffle(hidden.map((uid) => round.hands[uid]), rng);
+      hidden.forEach((uid, i) => { round.hands[uid] = cards[i]; });
+      events.push({ kind: 'wrong', rule, ...base, newSeekerId: seekerId });
+    } else {
+      const penalty = config.penaltyAmount;
+      round.penalties[seekerId] = (round.penalties[seekerId] ?? 0) + penalty;
+      round.cleared.push(accusedId);
+      events.push({ kind: 'wrong', rule, ...base, newSeekerId: seekerId, penalty });
+    }
+
+    if (config.maxMissesPerTurn > 0 && round.misses >= config.maxMissesPerTurn) {
+      // Too many misses: the target steps forward and the chain moves on.
+      const found = holderOf(round, target);
+      const giveUpSeeker = round.seekerId;
+      advance(round, found);
+      events.push({ kind: 'giveup', seekerId: giveUpSeeker, accusedId: found, seekerRole: step, targetRole: target, at: Date.now() });
+    }
+  }
+
+  round.log.push(...events);
+  return events;
+}
+
+/** Final per-player results for a finished round. */
+export function roundResults(round) {
+  return round.seats
+    .map((uid) => {
+      const idx = round.hands[uid];
+      const role = round.deck[idx];
+      const penalty = round.penalties[uid] ?? 0;
+      return {
+        userId: uid,
+        roleIndex: idx,
+        roleName: role.name,
+        roleAmount: role.amount,
+        penalty,
+        earned: role.amount - penalty,
+        correct: round.stats[uid]?.correct ?? 0,
+        wrong: round.stats[uid]?.wrong ?? 0,
+      };
+    })
+    .sort((a, b) => a.roleIndex - b.roleIndex);
+}
+
+/**
+ * The slice of a round one viewer is allowed to see. Hidden cards stay hidden
+ * until the round is over; a spectator (not seated) sees only public data.
+ */
+export function viewRound(round, viewerId) {
+  if (!round) return null;
+  const done = round.phase === 'done';
+  const isSeeker = round.seekerId === viewerId;
+  return {
+    number: round.number,
+    deck: round.deck.map(({ id, name, amount, icon, color }) => ({ id, name, amount, icon, color })),
+    seats: round.seats,
+    myRole: viewerId in round.hands ? round.hands[viewerId] : null,
+    revealed: done ? { ...round.hands } : { ...round.revealed },
+    step: round.step,
+    seekerId: round.seekerId,
+    targetRole: done ? null : round.step + 1,
+    candidates: isSeeker ? candidates(round) : [],
+    cleared: round.cleared,
+    misses: round.misses,
+    penalties: round.penalties,
+    log: round.log.slice(-30),
+    phase: round.phase,
+    turnDeadline: round.turnDeadline,
+  };
+}

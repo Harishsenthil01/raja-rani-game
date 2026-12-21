@@ -1,0 +1,9 @@
+{
+  "name": "Raja Rani",
+  "short_name": "Raja Rani",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#170d2b",
+  "theme_color": "#170d2b",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

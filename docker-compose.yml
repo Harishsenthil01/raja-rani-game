@@ -1,0 +1,25 @@
+# Self-hosting with PostgreSQL:  JWT_SECRET=$(openssl rand -hex 32) docker compose up -d
+services:
+  app:
+    build: .
+    ports: ["4000:4000"]
+    environment:
+      DATABASE_URL: postgres://rajarani:rajarani@db:5432/rajarani
+      JWT_SECRET: ${JWT_SECRET:-change-me-to-a-long-random-string}
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: rajarani
+      POSTGRES_PASSWORD: rajarani
+      POSTGRES_DB: rajarani
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rajarani"]
+      interval: 3s
+      retries: 20
+    restart: unless-stopped
+volumes:
+  pgdata:

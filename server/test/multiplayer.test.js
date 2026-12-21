@@ -1,0 +1,205 @@
+// End-to-end: a real server, real sockets, five bot players.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { io as connect } from 'socket.io-client';
+import { createApp } from '../src/app.js';
+import { defaultConfig } from '../src/game/config.js';
+
+delete process.env.DATABASE_URL;
+let app, base;
+
+before(async () => {
+  // TEST_DATABASE_URL runs this suite against a real PostgreSQL server instead of the embedded one.
+  app = await createApp({ databaseUrl: process.env.TEST_DATABASE_URL, timing: { revealMs: 30, forcedMs: 30, awayTurnSeconds: 1 }, clientDir: '/nonexistent' });
+  await new Promise((r) => app.server.listen(0, r));
+  base = `http://127.0.0.1:${app.server.address().port}`;
+});
+after(() => app.close());
+
+const api = async (path, { token, method = 'GET', body } = {}) => {
+  const res = await fetch(base + '/api' + path, {
+    method,
+    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: body && JSON.stringify(body),
+  });
+  return { status: res.status, body: await res.json() };
+};
+
+async function player(name) {
+  const { body } = await api('/auth/register', { method: 'POST', body: { username: name, password: 'secret123' } });
+  const socket = connect(base, { auth: { token: body.token }, transports: ['websocket'], forceNew: true });
+  const p = { name, id: body.user.id, token: body.token, socket, state: null, states: [] };
+  socket.on('room:state', (s) => { p.state = s; p.states.push(s); });
+  await new Promise((r) => socket.on('connect', r));
+  p.emit = (event, payload = {}) => new Promise((r) => socket.emit(event, payload, r));
+  return p;
+}
+
+const until = async (fn, ms = 5000) => {
+  const t = Date.now();
+  while (!fn()) {
+    if (Date.now() - t > ms) throw new Error('timed out waiting');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+};
+
+let players;
+
+test('register / login rules', async () => {
+  assert.equal((await api('/auth/register', { method: 'POST', body: { username: 'a', password: 'secret123' } })).status, 400);
+  assert.equal((await api('/auth/register', { method: 'POST', body: { username: 'valid_name', password: '123' } })).status, 400);
+  assert.equal((await api('/auth/register', { method: 'POST', body: { username: 'valid_name', password: 'secret123' } })).status, 201);
+  assert.equal((await api('/auth/register', { method: 'POST', body: { username: 'VALID_NAME', password: 'secret123' } })).status, 409);
+  assert.equal((await api('/auth/login', { method: 'POST', body: { username: 'valid_name', password: 'nope' } })).status, 401);
+  assert.equal((await api('/auth/login', { method: 'POST', body: { username: 'Valid_Name', password: 'secret123' } })).status, 200);
+  assert.equal((await api('/me')).status, 401);
+});
+
+test('room creation, joining and host-only controls', async () => {
+  players = await Promise.all(['asha', 'bala', 'chitra', 'dev', 'esha'].map(player));
+  const [host, ...rest] = players;
+  const config = { ...defaultConfig(), rounds: 3, turnSeconds: 0 };
+  const created = await host.emit('room:create', { config });
+  assert.ok(created.ok);
+  assert.match(created.code, /^[A-Z2-9]{6}$/);
+
+  const info = await api(`/rooms/${created.code.toLowerCase()}`, { token: rest[0].token });
+  assert.equal(info.body.joinable, true);
+  assert.equal(info.body.hostName, 'asha');
+
+  assert.equal((await rest[0].emit('room:join', { code: 'ZZZZZZ' })).ok, false);
+  for (const p of rest) assert.ok((await p.emit('room:join', { code: created.code })).ok);
+  await until(() => host.state?.players.length === 5);
+  assert.ok(host.state.players.every((p) => p.online));
+
+  // Non-hosts cannot change settings or start.
+  assert.equal((await rest[0].emit('game:start')).ok, false);
+  assert.equal((await rest[0].emit('room:config', { config })).ok, false);
+
+  // Room is full at 5.
+  const extra = await player('fiona');
+  const full = await extra.emit('room:join', { code: created.code });
+  assert.equal(full.ok, false);
+  assert.match(full.error, /full/);
+  extra.socket.close();
+});
+
+test('a full 3-round game: privacy, turns, scoring, history', async () => {
+  const [host] = players;
+  const leaks = [];
+  // Bots: whoever is seeker picks a random candidate; everyone checks they never see hidden cards.
+  for (const p of players) {
+    p.socket.on('room:state', (s) => {
+      const r = s.round;
+      if (!r) return;
+      if (r.phase !== 'done') {
+        for (const [uid, idx] of Object.entries(r.revealed)) if (idx > r.step) leaks.push({ viewer: p.name, uid, idx });
+        if (r.seekerId !== p.id && r.candidates.length) leaks.push({ viewer: p.name, candidates: true });
+      }
+      if (r.phase === 'seeking' && r.seekerId === p.id && r.candidates.length > 1) {
+        const pick = r.candidates[Math.floor(Math.random() * r.candidates.length)];
+        setTimeout(() => p.socket.emit('game:guess', { accusedId: pick }, () => {}), 5);
+      }
+    });
+  }
+
+  assert.ok((await host.emit('game:start')).ok);
+  for (let round = 1; round <= 3; round++) {
+    await until(() => ['round_end', 'finished'].includes(host.state.status) && host.state.game.roundsPlayed === round, 8000);
+    // Each player saw their own card during the round.
+    for (const p of players) assert.notEqual(p.states.findLast((s) => s.round?.number === round)?.round.myRole, null);
+    if (round < 3) {
+      assert.equal((await players[1].emit('game:next')).ok, false, 'only the host advances');
+      assert.ok((await host.emit('game:next')).ok);
+    }
+  }
+  await until(() => players.every((p) => p.state.status === 'finished'));
+  assert.deepEqual(leaks, []);
+
+  const game = host.state.game;
+  assert.equal(game.history.length, 3);
+  // Server totals equal the sum of each round's earnings, using configured amounts.
+  for (const p of players) {
+    const sum = game.history.reduce((acc, h) => acc + h.results.find((r) => r.userId === p.id).earned, 0);
+    assert.equal(game.totals[p.id], sum);
+  }
+  for (const h of game.history) {
+    assert.deepEqual(h.results.map((r) => r.roleAmount).sort((a, b) => b - a), [1000, 500, 300, 100, 0]);
+  }
+  assert.equal(game.standings[0].rank, 1);
+
+  const hist = await api('/history', { token: players[2].token });
+  assert.equal(hist.body.games.length, 1);
+  assert.equal(hist.body.games[0].rounds_played, 3);
+  const detail = await api(`/history/${hist.body.games[0].id}`, { token: players[2].token });
+  assert.equal(detail.body.game.rounds.length, 15);
+  const prof = await api('/profile', { token: players[2].token });
+  assert.equal(prof.body.stats.rounds, 3);
+  assert.equal(prof.body.stats.games, 1);
+});
+
+test('late join is refused unless allowed; reconnect restores state', async () => {
+  const [host, p2] = players;
+  assert.ok((await host.emit('game:again')).ok);
+  await until(() => host.state.status === 'lobby');
+  assert.ok((await host.emit('room:config', { config: { ...host.state.config, maxPlayers: 5, rounds: 1 } })).ok);
+  // Drop one player so a seat is free, start with 4.
+  assert.ok((await host.emit('room:kick', { userId: players[4].id })).ok);
+  assert.equal((await players[4].emit('room:join', { code: host.state.code })).ok, false, 'kicked players stay out');
+  assert.ok((await host.emit('game:start')).ok);
+  await until(() => host.state.round?.deck.length === 4);
+  assert.deepEqual(host.state.round.deck.map((r) => r.name), ['Raja', 'Rani', 'Mandri', 'Thief']);
+
+  const late = await player('gopal');
+  const refused = await late.emit('room:join', { code: host.state.code });
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /already started/);
+
+  // Reconnect: a fresh socket for p2 gets the current room state straight away.
+  p2.socket.close();
+  await until(() => host.state.players.find((p) => p.userId === p2.id).online === false);
+  const again = connect(base, { auth: { token: p2.token }, transports: ['websocket'], forceNew: true });
+  const restored = await new Promise((r) => again.on('room:state', r));
+  assert.equal(restored.code, host.state.code);
+  assert.equal(restored.round.myRole !== null, true);
+  await until(() => host.state.players.find((p) => p.userId === p2.id).online === true);
+  again.close();
+  late.socket.close();
+});
+
+test('an offline seeker is auto-played so the game never stalls', async () => {
+  const [host] = players;
+  // Whoever is seeking, if they are offline the server picks for them within awayTurnSeconds (1s here).
+  for (const p of players.slice(1, 4)) p.socket.close();
+  await until(() => host.state.status === 'finished', 15000);
+  assert.equal(host.state.game.history.length, 1);
+  for (const p of players) p.socket.close();
+});
+
+test('bad socket token is rejected', async () => {
+  const s = connect(base, { auth: { token: 'nope' }, transports: ['websocket'], forceNew: true });
+  const err = await new Promise((r) => s.on('connect_error', r));
+  assert.equal(err.message, 'unauthorized');
+  s.close();
+});
+
+test('rename and table stats', async () => {
+  const p = await player('renamer');
+  const other = await player('taken_name');
+  assert.equal((await api('/me', { token: p.token, method: 'PUT', body: { username: 'taken_name' } })).status, 409);
+  assert.equal((await api('/me', { token: p.token, method: 'PUT', body: { username: 'x' } })).status, 400);
+  const ok = await api('/me', { token: p.token, method: 'PUT', body: { username: 'Renamed_1' } });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.user.username, 'Renamed_1');
+  assert.equal((await api('/auth/login', { method: 'POST', body: { username: 'renamed_1', password: 'secret123' } })).status, 200);
+  const me = await api('/me', { token: ok.body.token });
+  assert.equal(me.body.user.username, 'Renamed_1');
+  // Table stats are for members of the room only.
+  const created = await p.emit('room:create', { config: defaultConfig() });
+  assert.equal((await api(`/rooms/${created.code}/players`, { token: other.token })).status, 404);
+  const stats = await api(`/rooms/${created.code}/players`, { token: p.token });
+  assert.equal(stats.body.players[0].username, 'Renamed_1');
+  assert.ok('winRate' in stats.body.players[0]);
+  p.socket.close();
+  other.socket.close();
+});

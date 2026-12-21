@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 44">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff3c4"/><stop offset="0.5" stop-color="#e9b949"/><stop offset="1" stop-color="#8a5a12"/></linearGradient>
+    <linearGradient id="v" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e9d5ff"/><stop offset="0.45" stop-color="#a855f7"/><stop offset="1" stop-color="#4c1d95"/></linearGradient>
+    <g id="wing">
+      <path d="M104 22 C 92 15, 74 13, 56 18 C 42 21, 24 21, 2 22 C 24 23, 42 24, 56 26 C 74 31, 92 29, 104 22 Z" fill="url(#g)"/>
+      <path d="M97 16 C 90 6, 76 5, 71 12 C 68 18, 75 21, 80 17" fill="none" stroke="url(#g)" stroke-width="2.2" stroke-linecap="round"/>
+      <path d="M97 28 C 90 38, 76 39, 71 32 C 68 26, 75 23, 80 27" fill="none" stroke="url(#g)" stroke-width="2.2" stroke-linecap="round"/>
+      <path d="M62 22 l4 -3 l4 3 l-4 3 z" fill="url(#v)" stroke="#f6d488" stroke-width="0.8"/>
+      <circle cx="40" cy="22" r="1.8" fill="#f6d488"/>
+    </g>
+  </defs>
+  <use href="#wing"/>
+  <use href="#wing" transform="matrix(-1 0 0 1 240 0)"/>
+  <path d="M120 0 L124 9 L116 9 Z M120 44 L124 35 L116 35 Z" fill="url(#g)"/>
+  <path d="M120 5 L136 22 L120 39 L104 22 Z" fill="url(#g)"/>
+  <path d="M120 10 L130 22 L120 34 L110 22 Z" fill="url(#v)"/>
+  <path d="M120 10 L125 22 L120 22 L115 22 Z" fill="#fff" opacity="0.45"/>
+</svg>
