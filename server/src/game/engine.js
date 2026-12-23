@@ -37,6 +37,7 @@ export function dealRound({ number, playerIds, config, rng = Math.random }) {
     cleared: [],
     misses: 0,
     penalties: {},
+    forfeits: {}, // userId -> true: ran out of time (or misses) and scores 0 this round
     stats: {},
     log: [{ kind: 'deal', seekerId, role: 0, at: Date.now() }],
     phase: 'reveal',
@@ -123,9 +124,10 @@ export function applyGuess(round, { seekerId, accusedId, config, rng = Math.rand
     }
 
     if (config.maxMissesPerTurn > 0 && round.misses >= config.maxMissesPerTurn) {
-      // Too many misses: the target steps forward and the chain moves on.
+      // Too many misses: the seeker scores 0 this round, the target is revealed and the chain moves on.
       const found = holderOf(round, target);
       const giveUpSeeker = round.seekerId;
+      (round.forfeits ??= {})[giveUpSeeker] = true;
       advance(round, found);
       events.push({ kind: 'giveup', seekerId: giveUpSeeker, accusedId: found, seekerRole: step, targetRole: target, at: Date.now() });
     }
@@ -135,6 +137,23 @@ export function applyGuess(round, { seekerId, accusedId, config, rng = Math.rand
   return events;
 }
 
+/**
+ * The seeker's time ran out: they score 0 this round, the player they were hunting is
+ * revealed, and that player takes the next turn.
+ */
+export function applyTimeout(round) {
+  if (round.phase !== 'seeking') throw new GameError('It is not time to guess.');
+  const seekerId = round.seekerId;
+  const step = round.step;
+  const found = holderOf(round, step + 1);
+  bump(round, seekerId, 'wrong');
+  (round.forfeits ??= {})[seekerId] = true;
+  advance(round, found);
+  const ev = { kind: 'timeout', seekerId, accusedId: found, seekerRole: step, targetRole: step + 1, at: Date.now() };
+  round.log.push(ev);
+  return [ev];
+}
+
 /** Final per-player results for a finished round. */
 export function roundResults(round) {
   return round.seats
@@ -142,13 +161,15 @@ export function roundResults(round) {
       const idx = round.hands[uid];
       const role = round.deck[idx];
       const penalty = round.penalties[uid] ?? 0;
+      const forfeit = !!round.forfeits?.[uid];
       return {
         userId: uid,
         roleIndex: idx,
         roleName: role.name,
         roleAmount: role.amount,
         penalty,
-        earned: role.amount - penalty,
+        forfeit,
+        earned: forfeit ? 0 : role.amount - penalty,
         correct: round.stats[uid]?.correct ?? 0,
         wrong: round.stats[uid]?.wrong ?? 0,
       };
@@ -177,6 +198,7 @@ export function viewRound(round, viewerId) {
     cleared: round.cleared,
     misses: round.misses,
     penalties: round.penalties,
+    forfeits: round.forfeits ?? {},
     log: round.log.slice(-30),
     phase: round.phase,
     turnDeadline: round.turnDeadline,
