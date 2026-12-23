@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { defaultConfig, sanitizeConfig, buildDeck } from '../src/game/config.js';
-import { dealRound, applyGuess, candidates, forcedCandidate, roundResults, viewRound, GameError } from '../src/game/engine.js';
+import { dealRound, applyGuess, applyTimeout, candidates, forcedCandidate, roundResults, viewRound, GameError } from '../src/game/engine.js';
 
 const players = [1, 2, 3, 4, 5];
 
@@ -95,6 +95,34 @@ test('max misses reveals the target and moves on', () => {
   assert.equal(evs.at(-1).kind, 'giveup');
   assert.equal(round.step, 1);
   checkInvariant(round);
+});
+
+test('max misses: the seeker scores 0 this round', () => {
+  const { round, config } = setup('penalty', { maxMissesPerTurn: 1 });
+  const raja = round.seekerId;
+  applyGuess(round, { seekerId: raja, accusedId: notHolder(round, 1), config });
+  while (round.phase === 'seeking') applyGuess(round, { seekerId: round.seekerId, accusedId: holder(round, round.step + 1), config });
+  const r = roundResults(round).find((x) => x.userId === raja);
+  assert.equal(r.forfeit, true);
+  assert.equal(r.earned, 0);
+});
+
+test('timeout: seeker scores 0, the hunted card is revealed and takes the turn', () => {
+  const { round, config } = setup('swap');
+  const raja = round.seekerId;
+  const rani = holder(round, 1);
+  const evs = applyTimeout(round);
+  assert.equal(evs[0].kind, 'timeout');
+  assert.equal(evs[0].accusedId, rani);
+  assert.equal(round.revealed[rani], 1);
+  assert.equal(round.seekerId, rani);
+  assert.equal(round.step, 1);
+  checkInvariant(round);
+  assert.equal(viewRound(round, rani).forfeits[raja], true);
+  while (round.phase === 'seeking') applyGuess(round, { seekerId: round.seekerId, accusedId: holder(round, round.step + 1), config });
+  const results = roundResults(round);
+  assert.equal(results.find((x) => x.userId === raja).earned, 0, 'the Raja who timed out gets nothing');
+  assert.equal(results.find((x) => x.userId === rani).earned, 500, 'everyone else is paid as usual');
 });
 
 test('random games always terminate with a valid result (all rules)', () => {

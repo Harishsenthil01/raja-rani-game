@@ -203,3 +203,45 @@ test('rename and table stats', async () => {
   p.socket.close();
   other.socket.close();
 });
+
+test('voice: relay stays inside the room, private talk is private, mic drops when the listener leaves', async () => {
+  const [hari, mani, ravi, outsider] = await Promise.all(['v_hari', 'v_mani', 'v_ravi', 'v_out'].map(player));
+  for (const p of [hari, mani, ravi, outsider]) {
+    p.voice = null;
+    p.signals = [];
+    p.socket.on('voice:state', (s) => { p.voice = s; });
+    p.socket.on('voice:signal', (s) => p.signals.push(s));
+  }
+  const { code } = await hari.emit('room:create', { config: defaultConfig() });
+  for (const p of [mani, ravi]) assert.ok((await p.emit('room:join', { code })).ok);
+  await outsider.emit('room:create', { config: defaultConfig() });
+
+  // Connection setup is relayed only between players of the same room.
+  assert.ok((await hari.emit('voice:signal', { to: mani.id, data: { type: 'offer', sdp: 'x' } })).ok);
+  await until(() => mani.signals.length === 1);
+  assert.deepEqual(mani.signals[0], { from: hari.id, data: { type: 'offer', sdp: 'x' } });
+  assert.equal((await hari.emit('voice:signal', { to: outsider.id, data: { type: 'offer', sdp: 'x' } })).ok, false);
+  assert.equal((await hari.emit('voice:signal', { to: hari.id, data: {} })).ok, false);
+  assert.equal(outsider.signals.length, 0);
+
+  // Talking to everyone: everyone in the room sees it, the other room doesn't.
+  assert.ok((await mani.emit('voice:status', { live: true })).ok);
+  await until(() => ravi.voice?.speakers.length === 1);
+  assert.deepEqual(ravi.voice.speakers[0], { userId: mani.id, private: false, toMe: false });
+  assert.equal(outsider.voice?.speakers.length ?? 0, 0);
+
+  // Private talk to Hari: Hari sees "to you", Ravi only sees "private" without the listener.
+  assert.ok((await mani.emit('voice:status', { live: true, to: hari.id })).ok);
+  await until(() => hari.voice?.speakers[0]?.toMe === true);
+  await until(() => ravi.voice?.speakers[0]?.private === true);
+  assert.equal(ravi.voice.speakers[0].toMe, false);
+  assert.equal(ravi.voice.speakers[0].to, undefined, 'others never learn who the private listener is');
+  assert.equal((await mani.emit('voice:status', { live: true, to: outsider.id })).ok, false);
+
+  // When the listener leaves, the private talk stops (it never falls back to everyone).
+  await hari.emit('room:leave');
+  await until(() => ravi.voice?.speakers.length === 0);
+  assert.equal(mani.voice.speakers.length, 0);
+
+  for (const p of [hari, mani, ravi, outsider]) p.socket.close();
+});
