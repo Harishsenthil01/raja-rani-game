@@ -137,12 +137,47 @@ export class RoomManager {
     if (room) this.exclusive(() => { this.arm(room, { keepDeadline: true }); this.broadcast(room); });
   }
 
+  // ---------- accounts & saving
+
+  /** Stop someone whose account was deleted while their phone was still signed in. */
+  async requireAccount(user) {
+    if ((await this.store.existingUsers([user.id])).has(user.id)) return;
+    await this._leave(user.id);
+    this.onAccountGone?.(user.id);
+    throw new GameError('This account no longer exists. Please create a new one.');
+  }
+
+  /** Remove players whose account was deleted; returns their names. */
+  async dropDeleted(room) {
+    const players = this.activePlayers(room);
+    const exists = await this.store.existingUsers(players.map((p) => p.userId));
+    const gone = players.filter((p) => !exists.has(p.userId));
+    for (const p of gone) {
+      await this._leave(p.userId);
+      this.onAccountGone?.(p.userId);
+    }
+    return gone.map((p) => p.username);
+  }
+
+  /** Save to history. The live table never waits on, or breaks because of, a database problem. */
+  async record(what, fn) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        return await fn();
+      } catch (e) {
+        console.error(`${what} not saved (attempt ${attempt})`, e);
+      }
+    }
+    return undefined;
+  }
+
   // ---------- lobby actions
 
   createRoom(user, rawConfig) {
     return this.exclusive(async () => {
       const { config, errors } = sanitizeConfig(rawConfig);
       if (errors.length) throw new GameError(errors[0]);
+      await this.requireAccount(user);
       await this._leave(user.id);
       const room = {
         code: await this.uniqueCode(),
@@ -165,6 +200,7 @@ export class RoomManager {
 
   join(user, rawCode) {
     return this.exclusive(async () => {
+      await this.requireAccount(user);
       const code = normalizeCode(rawCode);
       const room = this.rooms.get(code);
       if (!room) throw new GameError('No room with that ID. Check the code and try again.');
@@ -220,7 +256,7 @@ export class RoomManager {
     this.clearAllTimers(room);
     this.rooms.delete(room.code);
     for (const p of room.players) if (this.userRoom.get(p.userId) === room.code) this.userRoom.delete(p.userId);
-    await this.store.deleteRoom(room.code);
+    await this.record('closed room', () => this.store.deleteRoom(room.code));
   }
 
   updateConfig(user, rawConfig) {
@@ -262,6 +298,9 @@ export class RoomManager {
       const room = this.requireRoom(user.id);
       this.requireHost(room, user.id);
       if (!['lobby', 'finished'].includes(room.status)) throw new GameError('A game is already running.');
+      await this.requireAccount(user);
+      const gone = await this.dropDeleted(room);
+      if (gone.length) throw new GameError(`${gone.join(', ')} left: that account was deleted. Tap Start again to play without them.`);
       const players = this.activePlayers(room);
       if (players.length < LIMITS.minPlayers) throw new GameError(`You need at least ${LIMITS.minPlayers} players to start.`);
       buildDeck(room.config, players.length); // throws a readable error if roles don't fit
@@ -292,7 +331,7 @@ export class RoomManager {
     for (const p of players) {
       if (!(p.userId in game.totals)) {
         game.totals[p.userId] = 0;
-        await this.store.addGamePlayer(game.id, p);
+        await this.record('late player', () => this.store.addGamePlayer(game.id, p));
       }
     }
     room.round = dealRound({ number: game.history.length + 1, playerIds: players.map((p) => p.userId), config: game.config });
@@ -379,7 +418,7 @@ export class RoomManager {
     const results = roundResults(round).map((r) => ({ ...r, username: names.get(r.userId) ?? 'Player' }));
     for (const r of results) game.totals[r.userId] = (game.totals[r.userId] ?? 0) + r.earned;
     game.history.push({ number: round.number, results, finishedAt: Date.now() });
-    await this.store.saveRound(game.id, round.number, results, game.totals);
+    await this.record(`round ${round.number}`, () => this.store.saveRound(game.id, round.number, results, game.totals));
 
     room.players = room.players.filter((p) => !p.left); // drop players who left mid-round
     const enough = this.activePlayers(room).length >= LIMITS.minPlayers;
@@ -402,7 +441,7 @@ export class RoomManager {
     game.finishedAt = Date.now();
     game.endReason = reason;
     room.status = 'finished';
-    await this.store.finishGame(game.id, game.standings);
+    await this.record('final result', () => this.store.finishGame(game.id, game.standings));
   }
 
   nextRound(user) {

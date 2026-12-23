@@ -70,7 +70,16 @@ export async function openDatabase({ url = process.env.DATABASE_URL, dataDir } =
     const privateHost = !host.includes('.') || /^(localhost|127\.|10\.|192\.168\.)/.test(host);
     const ssl = url.includes('sslmode=') ? undefined : process.env.PGSSL === 'disable' || (privateHost && process.env.PGSSL !== 'require') ? false : { rejectUnauthorized: false };
     const pool = new pg.Pool({ connectionString: url, ssl, max: Number(process.env.PG_POOL_MAX) || 10 });
-    query = (sql, params) => pool.query(sql, params);
+    // Without this, a connection the database closes while idle would crash the whole server.
+    pool.on('error', (e) => console.error('idle database connection lost:', e.message));
+    query = async (sql, params) => {
+      try {
+        return await pool.query(sql, params);
+      } catch (e) {
+        if (!connectionLost(e)) throw e;
+        return pool.query(sql, params); // the pool opens a fresh connection
+      }
+    };
     close = () => pool.end();
     kind = 'postgres';
   } else {
@@ -92,6 +101,9 @@ export async function openDatabase({ url = process.env.DATABASE_URL, dataDir } =
   if (kind === 'postgres') await query(SCHEMA);
   return createStore({ query, close, kind });
 }
+
+/** A hosted database drops connections when it sleeps or restarts; one retry gets a new one. */
+const connectionLost = (e) => ['57P01', '57P02', '57P03', '08006', '08003', 'ECONNRESET', 'EPIPE'].includes(e.code) || /Connection terminated/i.test(e.message ?? '');
 
 function createStore({ query, close, kind }) {
   const one = async (sql, params) => (await query(sql, params)).rows[0] ?? null;
@@ -122,8 +134,16 @@ function createStore({ query, close, kind }) {
     getUser(id) {
       return one('SELECT id, username, saved_config, created_at FROM users WHERE id = $1', [id]);
     },
+    /** Which of these accounts still exist. */
+    async existingUsers(ids) {
+      return new Set((await many('SELECT id FROM users WHERE id = ANY($1::int[])', [ids])).map((r) => r.id));
+    },
     renameUser(id, username) {
       return one('UPDATE users SET username = $2 WHERE id = $1 RETURNING id, username, created_at', [id, username]);
+    },
+    /** Removes the account and, through the foreign keys, its scores. */
+    deleteUser(id) {
+      return query('DELETE FROM users WHERE id = $1', [id]);
     },
     saveUserConfig(id, config) {
       return query('UPDATE users SET saved_config = $2 WHERE id = $1', [id, JSON.stringify(config)]);
@@ -150,16 +170,20 @@ function createStore({ query, close, kind }) {
 
     // ---- games & history
     async createGame({ roomCode, hostId, config, totalRounds, players }) {
+      // One statement, so a failure never leaves a half-saved game behind.
       const g = await one(
-        'INSERT INTO games (room_code, host_id, config, total_rounds) VALUES ($1, $2, $3, $4) RETURNING id',
-        [roomCode, hostId, JSON.stringify(config), totalRounds],
+        `WITH g AS (INSERT INTO games (room_code, host_id, config, total_rounds) VALUES ($1, $2, $3, $4) RETURNING id),
+              p AS (INSERT INTO game_players (game_id, user_id, username)
+                    SELECT g.id, u.id, x.username FROM g, jsonb_to_recordset($5::jsonb) AS x("userId" int, username text)
+                      JOIN users u ON u.id = x."userId")
+         SELECT id FROM g`,
+        [roomCode, hostId, JSON.stringify(config), totalRounds, JSON.stringify(players.map(({ userId, username }) => ({ userId, username })))],
       );
-      for (const p of players) await this.addGamePlayer(g.id, p);
       return g.id;
     },
     addGamePlayer(gameId, { userId, username }) {
       return query(
-        'INSERT INTO game_players (game_id, user_id, username) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+        'INSERT INTO game_players (game_id, user_id, username) SELECT $1::int, u.id, $3::text FROM users u WHERE u.id = $2::int ON CONFLICT DO NOTHING',
         [gameId, userId, username],
       );
     },
@@ -167,7 +191,8 @@ function createStore({ query, close, kind }) {
       for (const r of results) {
         await query(
           `INSERT INTO round_results (game_id, round_number, user_id, role_name, role_index, role_amount, penalty, earned, correct, wrong)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
+           SELECT $1::int,$2::int,u.id,$4::text,$5::int,$6::int,$7::int,$8::int,$9::int,$10::int
+             FROM users u WHERE u.id = $3::int ON CONFLICT DO NOTHING`,
           [gameId, roundNumber, r.userId, r.roleName, r.roleIndex, r.roleAmount, r.penalty, r.earned, r.correct, r.wrong],
         );
       }
@@ -181,7 +206,7 @@ function createStore({ query, close, kind }) {
         await query('UPDATE game_players SET total = $3, rank = $4 WHERE game_id = $1 AND user_id = $2', [gameId, s.userId, s.total, s.rank]);
       }
       const winner = standings.find((s) => s.rank === 1);
-      await query('UPDATE games SET ended_at = now(), winner_id = $2 WHERE id = $1', [gameId, winner?.userId ?? null]);
+      await query('UPDATE games SET ended_at = now(), winner_id = (SELECT id FROM users WHERE id = $2) WHERE id = $1', [gameId, winner?.userId ?? null]);
     },
 
     listGames(userId, limit = 50) {

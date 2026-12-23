@@ -13,11 +13,23 @@ export async function createAuth(store) {
   const verify = (token) => {
     try {
       const p = jwt.verify(token, secret);
-      return { id: Number(p.sub), username: p.name };
+      return { id: Number(p.sub), username: p.name, issuedAt: (p.iat ?? 0) * 1000 };
     } catch {
       return null;
     }
   };
+
+  /**
+   * The signed-in user, or null. A token outlives its account when the account is deleted, so look
+   * the account up too (and refuse a token older than the account: the id belongs to someone new).
+   */
+  async function authenticate(token) {
+    const claim = token ? verify(token) : null;
+    if (!claim) return null;
+    const user = await store.getUser(claim.id);
+    if (!user || new Date(user.created_at).getTime() - claim.issuedAt > 5 * 60_000) return null;
+    return { id: user.id, username: user.username };
+  }
 
   // Tiny in-memory limiter for login/register attempts.
   const attempts = new Map();
@@ -66,15 +78,20 @@ export async function createAuth(store) {
     return { token: sign(user), user: publicUser(user) };
   }
 
-  const middleware = (req, res, next) => {
-    const token = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
-    const user = token && verify(token);
+  const middleware = async (req, res, next) => {
+    let user;
+    try {
+      user = await authenticate((req.headers.authorization ?? '').replace(/^Bearer\s+/i, ''));
+    } catch (e) {
+      console.error('sign-in check failed', e);
+      return res.status(503).json({ error: 'The game server is busy. Please try again.' });
+    }
     if (!user) return res.status(401).json({ error: 'Please sign in again.' });
     req.user = user;
     next();
   };
 
-  return { register, login, rename, verify, middleware, limited };
+  return { register, login, rename, authenticate, middleware, limited };
 }
 
 export const publicUser = (u) => ({ id: u.id, username: u.username, createdAt: u.created_at });

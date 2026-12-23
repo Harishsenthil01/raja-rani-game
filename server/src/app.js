@@ -42,6 +42,13 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
     timing,
     emitToUser: (userId, event, payload) => io.to(`user:${userId}`).emit(event, payload),
   });
+  // Close the raw connection (not a polite disconnect): the app then reconnects, is refused, and shows sign-in.
+  // A short wait lets the reply that explains why reach the phone first.
+  rooms.onAccountGone = (userId) => {
+    setTimeout(() => {
+      for (const id of [...(io.sockets.adapter.rooms.get(`user:${userId}`) ?? [])]) io.sockets.sockets.get(id)?.conn.close();
+    }, 300).unref();
+  };
   const restored = await rooms.restore();
   const voice = new Voice({ rooms, emitToUser: (userId, event, payload) => io.to(`user:${userId}`).emit(event, payload) });
   // Voice connects phones directly. STUN finds a route on most networks; set TURN_URL (+ username/credential)
@@ -136,8 +143,14 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
   }
 
   // ---------- realtime
-  io.use((socket, next) => {
-    const user = auth.verify(socket.handshake.auth?.token);
+  io.use(async (socket, next) => {
+    let user;
+    try {
+      user = await auth.authenticate(socket.handshake.auth?.token);
+    } catch (e) {
+      console.error('sign-in check failed', e);
+      return next(new Error('busy')); // the app keeps its sign-in and tries again
+    }
     if (!user) return next(new Error('unauthorized'));
     socket.data.user = user;
     next();
