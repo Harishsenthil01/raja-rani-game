@@ -7,6 +7,7 @@ import { Server } from 'socket.io';
 import { openDatabase } from './db.js';
 import { createAuth, HttpError, publicUser } from './auth.js';
 import { RoomManager } from './rooms.js';
+import { Voice } from './voice.js';
 import { GameError } from './game/engine.js';
 import { defaultConfig, sanitizeConfig, WRONG_GUESS_RULES, ICONS, COLORS, LIMITS } from './game/config.js';
 
@@ -16,12 +17,25 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
   const store = await openDatabase({ url: databaseUrl, dataDir });
   const auth = await createAuth(store);
 
+  // Auth is a bearer token (never a cookie), so letting other origins call in is safe; the mobile app and its web preview need it.
+  const allowOrigin = process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',') : '*';
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '64kb' }));
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && (allowOrigin === '*' || allowOrigin.includes(origin))) {
+      res.set('Access-Control-Allow-Origin', allowOrigin === '*' ? '*' : origin);
+      res.set('Access-Control-Allow-Headers', 'authorization, content-type');
+      res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.set('Access-Control-Max-Age', '600');
+    }
+    if (req.method === 'OPTIONS') return res.sendStatus(204);
+    next();
+  });
   const server = http.createServer(app);
-  const io = new Server(server, { cors: process.env.CORS_ORIGIN ? { origin: process.env.CORS_ORIGIN.split(',') } : undefined });
+  const io = new Server(server, { cors: { origin: allowOrigin } });
 
   const rooms = new RoomManager({
     store,
@@ -29,6 +43,11 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
     emitToUser: (userId, event, payload) => io.to(`user:${userId}`).emit(event, payload),
   });
   const restored = await rooms.restore();
+  const voice = new Voice({ rooms, emitToUser: (userId, event, payload) => io.to(`user:${userId}`).emit(event, payload) });
+  // Voice connects phones directly. STUN finds a route on most networks; set TURN_URL (+ username/credential)
+  // to relay audio for players behind strict mobile or office networks.
+  const iceServers = [{ urls: (process.env.STUN_URLS || 'stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302').split(',') }];
+  if (process.env.TURN_URL) iceServers.push({ urls: process.env.TURN_URL.split(','), username: process.env.TURN_USERNAME, credential: process.env.TURN_CREDENTIAL });
 
   // ---------- REST API
   const api = express.Router();
@@ -40,7 +59,7 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
       res.status(500).json({ error: 'Something went wrong. Please try again.' });
     });
 
-  api.get('/health', (req, res) => res.json({ ok: true, db: store.kind, rooms: rooms.rooms.size }));
+  api.get('/health', (req, res) => res.json({ ok: true, app: 'raja-rani', db: store.kind, rooms: rooms.rooms.size }));
 
   api.post('/auth/register', wrap(async (req, res) => {
     if (auth.limited(`reg:${req.ip}`)) throw new HttpError(429, 'Too many attempts. Try again in a few minutes.');
@@ -51,7 +70,7 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
     res.json(await auth.login(req.body?.username, req.body?.password));
   }));
 
-  api.get('/meta', (req, res) => res.json({ defaultConfig: defaultConfig(), rules: WRONG_GUESS_RULES, icons: ICONS, colors: COLORS, limits: LIMITS }));
+  api.get('/meta', (req, res) => res.json({ defaultConfig: defaultConfig(), rules: WRONG_GUESS_RULES, icons: ICONS, colors: COLORS, limits: LIMITS, iceServers }));
 
   api.use(auth.middleware);
 
@@ -140,18 +159,25 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
         }
       });
 
-    handle('room:create', async ({ config }) => ({ code: await rooms.createRoom(user, config) }));
-    handle('room:join', async ({ code }) => ({ code: await rooms.join(user, code) }));
-    handle('room:leave', () => rooms.leave(user));
+    handle('room:create', async ({ config }) => { voice.drop(user.id); const code = await rooms.createRoom(user, config); voice.drop(user.id); return { code }; });
+    handle('room:join', async ({ code }) => { voice.drop(user.id); const joined = await rooms.join(user, code); voice.drop(user.id); return { code: joined }; });
+    handle('room:leave', async () => { voice.drop(user.id); await rooms.leave(user); });
     handle('room:config', async ({ config }) => ({ config: await rooms.updateConfig(user, config) }));
-    handle('room:kick', ({ userId }) => rooms.kick(user, userId));
+    handle('room:kick', async ({ userId }) => { await rooms.kick(user, userId); voice.drop(Number(userId)); });
     handle('game:start', () => rooms.start(user));
     handle('game:guess', ({ accusedId }) => rooms.guess(user, accusedId));
     handle('game:next', () => rooms.nextRound(user));
     handle('game:end', () => rooms.endGame(user));
     handle('game:again', () => rooms.playAgain(user));
 
-    socket.on('disconnect', () => rooms.disconnect(user.id));
+    handle('voice:signal', (payload) => voice.signal(user.id, payload));
+    handle('voice:status', (payload) => voice.status(user.id, payload));
+    voice.sync(user.id);
+
+    socket.on('disconnect', () => {
+      rooms.disconnect(user.id);
+      if (!rooms.isOnline(user.id)) voice.drop(user.id);
+    });
   });
 
   const sweeper = setInterval(() => rooms.sweep().catch(console.error), 10 * 60_000);

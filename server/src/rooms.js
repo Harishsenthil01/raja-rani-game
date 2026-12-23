@@ -4,7 +4,7 @@
 
 import crypto from 'node:crypto';
 import { sanitizeConfig, buildDeck, LIMITS } from './game/config.js';
-import { dealRound, applyGuess, forcedCandidate, candidates, roundResults, viewRound, GameError } from './game/engine.js';
+import { dealRound, applyGuess, applyTimeout, forcedCandidate, candidates, roundResults, viewRound, GameError } from './game/engine.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
 const DEFAULT_TIMING = { revealMs: 5000, forcedMs: 2200, awayTurnSeconds: 20 };
@@ -335,17 +335,21 @@ export class RoomManager {
     if (keepDeadline && round.turnDeadline) deadline = Math.min(round.turnDeadline, deadline);
     if (keepDeadline && round.turnDeadline && !away) deadline = round.turnDeadline;
     round.turnDeadline = deadline;
-    this.setTimer(room, 'turn', Math.max(0, deadline - Date.now()), () => {
-      const options = candidates(room.round);
-      if (!options.length) return;
-      return this.autoGuess(room, options[crypto.randomInt(options.length)], 'timeout');
-    });
+    // Out of time: the seeker scores 0 this round and the hidden card is revealed.
+    this.setTimer(room, 'turn', Math.max(0, deadline - Date.now()), () => this.timeOut(room));
   }
 
   async autoGuess(room, accusedId, cause) {
     const round = room.round;
     if (room.status !== 'playing' || round?.phase !== 'seeking') return;
     applyGuess(round, { seekerId: round.seekerId, accusedId, config: room.game.config, cause });
+    await this.afterMove(room);
+  }
+
+  async timeOut(room) {
+    const round = room.round;
+    if (room.status !== 'playing' || round?.phase !== 'seeking') return;
+    applyTimeout(round);
     await this.afterMove(room);
   }
 
