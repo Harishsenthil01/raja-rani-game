@@ -40,7 +40,14 @@ export function describeEvent(ev, { deck, name, me }) {
       return { tone: 'bad', title, text: `${notIt} ${who(ev.seekerId)} ${isMe(ev.seekerId) ? 'lose' : 'loses'} ${money(ev.penalty)} and ${isMe(ev.seekerId) ? 'guess' : 'guesses'} again.` };
     }
     case 'giveup':
-      return { tone: 'info', title: `Too many misses — the ${role(ev.targetRole)} steps forward`, text: `${who(ev.accusedId)} ${isMe(ev.accusedId) ? 'were' : 'was'} the ${role(ev.targetRole)}.` };
+    case 'timeout': {
+      const was = `${who(ev.accusedId)} ${isMe(ev.accusedId) ? 'are' : 'is'} the ${role(ev.targetRole)}`;
+      return {
+        tone: 'bad',
+        title: ev.kind === 'timeout' ? `Time's up! ${was}` : `Too many misses! ${was}`,
+        text: `${who(ev.seekerId)} ${isMe(ev.seekerId) ? 'score' : 'scores'} ₹0 this round.`,
+      };
+    }
     default:
       return null;
   }
