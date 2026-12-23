@@ -5,10 +5,10 @@ import { TimerRing } from './ui.jsx';
 import { roleStyle } from '../lib/roles.js';
 import { hueFor, money } from '../lib/format.js';
 
-const MOVE_KINDS = new Set(['correct', 'forced', 'wrong', 'giveup']);
+const MOVE_KINDS = new Set(['correct', 'forced', 'wrong', 'giveup', 'timeout']);
 const keyOf = (e) => `${e.at}-${e.kind}-${e.seekerId}-${e.accusedId}`;
 const ARROW_MS = 650;
-const DURATION = { correct: 1700, forced: 1700, giveup: 1700, wrong: 2100 };
+const DURATION = { correct: 1700, forced: 1700, giveup: 1700, timeout: 1700, wrong: 2100 };
 
 /** Others sit on an arc from middle-left, over the top, to middle-right (clockwise from you). */
 function seatAngles(n) {
@@ -339,7 +339,7 @@ function Outcome({ ev, deck, name }) {
   return (
     <div className="stage stage--good">
       <Check size={24} />
-      <b>{ev.kind === 'giveup' ? 'Revealed!' : ev.kind === 'forced' ? 'Caught!' : 'Correct!'}</b>
+      <b>{ev.kind === 'giveup' || ev.kind === 'timeout' ? 'Revealed!' : ev.kind === 'forced' ? 'Caught!' : 'Correct!'}</b>
       <span><em>{name(ev.accusedId)}</em> {be(ev.accusedId)} the {target.name}</span>
     </div>
   );
