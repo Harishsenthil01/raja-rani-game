@@ -3,6 +3,7 @@ services:
   - type: web
     name: raja-rani
     runtime: node
+    region: singapore
     plan: free
     buildCommand: npm ci && npm run build
     startCommand: npm start
@@ -18,4 +19,5 @@ services:
           property: connectionString
 databases:
   - name: raja-rani-db
+    region: singapore
     plan: free

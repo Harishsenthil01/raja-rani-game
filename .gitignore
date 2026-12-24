@@ -3,3 +3,10 @@ client/dist
 server/data
 .DS_Store
 .env
+
+# the phone app is built separately; only the server and website are deployed
+mobile/
+*.apk
+*.keystore
+keystore.properties
+.claude/

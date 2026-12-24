@@ -59,10 +59,50 @@ CREATE TABLE IF NOT EXISTS round_results (
 );
 CREATE INDEX IF NOT EXISTS round_results_user ON round_results (user_id);
 CREATE INDEX IF NOT EXISTS game_players_user ON game_players (user_id);
+
+-- Shared by every game on Retro Game except Raja Rani, which keeps its own tables above.
+CREATE TABLE IF NOT EXISTS game_rooms (
+  code       TEXT PRIMARY KEY,
+  game       TEXT NOT NULL,
+  host_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status     TEXT NOT NULL,
+  state      JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS matches (
+  id         SERIAL PRIMARY KEY,
+  game       TEXT NOT NULL,
+  room_code  TEXT NOT NULL,
+  host_id    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  settings   JSONB NOT NULL,
+  rounds     INTEGER NOT NULL DEFAULT 0,
+  winner_id  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  result     JSONB,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  ended_at   TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS match_players (
+  match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+  user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  username TEXT NOT NULL,
+  seat     INTEGER NOT NULL DEFAULT 0,
+  score    INTEGER NOT NULL DEFAULT 0,
+  rank     INTEGER,
+  stats    JSONB,
+  PRIMARY KEY (match_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS match_rounds (
+  match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+  number   INTEGER NOT NULL,
+  detail   JSONB NOT NULL,
+  PRIMARY KEY (match_id, number)
+);
+CREATE INDEX IF NOT EXISTS match_players_user ON match_players (user_id);
+CREATE INDEX IF NOT EXISTS game_rooms_host ON game_rooms (host_id);
 `;
 
 export async function openDatabase({ url = process.env.DATABASE_URL, dataDir } = {}) {
-  let query, close, kind;
+  let query, exec, close, kind;
   if (url) {
     const { default: pg } = await import('pg');
     // SSL for public hosts; none for local or private-network hosts (e.g. docker "db", Render "dpg-xxx-a").
@@ -80,6 +120,7 @@ export async function openDatabase({ url = process.env.DATABASE_URL, dataDir } =
         return pool.query(sql, params); // the pool opens a fresh connection
       }
     };
+    exec = (sql) => query(sql); // no parameters, so several statements can go in one call
     close = () => pool.end();
     kind = 'postgres';
   } else {
@@ -94,24 +135,30 @@ export async function openDatabase({ url = process.env.DATABASE_URL, dataDir } =
       chain = run.catch(() => {});
       return run;
     };
+    exec = (sql) => {
+      const run = chain.then(() => db.exec(sql));
+      chain = run.catch(() => {});
+      return run;
+    };
     close = () => db.close();
     kind = dataDir ? 'pglite' : 'pglite-memory';
-    await db.exec(SCHEMA);
   }
-  if (kind === 'postgres') await query(SCHEMA);
-  return createStore({ query, close, kind });
+  await exec(SCHEMA);
+  return createStore({ query, exec, close, kind });
 }
 
 /** A hosted database drops connections when it sleeps or restarts; one retry gets a new one. */
 const connectionLost = (e) => ['57P01', '57P02', '57P03', '08006', '08003', 'ECONNRESET', 'EPIPE'].includes(e.code) || /Connection terminated/i.test(e.message ?? '');
 
-function createStore({ query, close, kind }) {
+function createStore({ query, exec, close, kind }) {
   const one = async (sql, params) => (await query(sql, params)).rows[0] ?? null;
   const many = async (sql, params) => (await query(sql, params)).rows;
 
   return {
     kind,
     close,
+    /** For game modules, which keep their own tables and queries in their own folder. */
+    sql: { query, exec, one, many },
 
     async getMeta(key) {
       return (await one('SELECT value FROM app_meta WHERE key = $1', [key]))?.value ?? null;
@@ -165,7 +212,7 @@ function createStore({ query, close, kind }) {
       return (await many('SELECT state FROM rooms')).map((r) => r.state);
     },
     async roomCodeTaken(code) {
-      return Boolean(await one('SELECT 1 AS x FROM rooms WHERE code = $1', [code]));
+      return Boolean(await one('SELECT 1 AS x FROM rooms WHERE code = $1 UNION ALL SELECT 1 FROM game_rooms WHERE code = $1 LIMIT 1', [code]));
     },
 
     // ---- games & history

@@ -245,3 +245,79 @@ test('voice: relay stays inside the room, private talk is private, mic drops whe
 
   for (const p of [hari, mani, ravi, outsider]) p.socket.close();
 });
+
+/** A room of `n` new players that has just been started. The first one is the host. */
+async function table(n, prefix, config = {}) {
+  const people = await Promise.all(Array.from({ length: n }, (_, i) => player(`${prefix}_${i + 1}`)));
+  for (const p of people) p.socket.on('room:none', () => { p.state = null; });
+  const { code } = await people[0].emit('room:create', { config: { ...defaultConfig(), turnSeconds: 0, ...config } });
+  for (const p of people.slice(1)) assert.ok((await p.emit('room:join', { code })).ok);
+  assert.ok((await people[0].emit('game:start')).ok);
+  await until(() => people.every((p) => p.state?.round?.phase === 'seeking'));
+  return { people, code, room: app.rooms.rooms.get(code) };
+}
+/** Every hunter finds the right player at once, until the round is over. */
+async function playRound({ people, room }) {
+  const n = room.round.number;
+  while (room.status === 'playing' && room.round.number === n) {
+    const { seekerId, step, turn, phase } = room.round;
+    const p = people.find((x) => x.id === seekerId);
+    const target = room.round.seats.find((id) => room.round.hands[id] === step + 1);
+    if (phase === 'seeking' && p.state.round.turn === turn && p.state.round.candidates.length > 1) await p.emit('game:guess', { accusedId: target, turn });
+    await new Promise((r) => setTimeout(r, 2));
+  }
+}
+
+test('someone leaves on the results screen: with too few left, "next round" shows the final result', async () => {
+  const t = await table(3, 'few', { rounds: 5 });
+  const [host, second, third] = t.people;
+  await playRound(t);
+  await until(() => host.state.status === 'round_end');
+  assert.ok((await third.emit('room:leave')).ok);
+  await until(() => host.state.players.length === 2);
+  assert.equal(host.state.status, 'round_end', 'the results stay up until the host goes on');
+  const next = await host.emit('game:next');
+  assert.ok(next.ok, next.error);
+  await until(() => host.state.status === 'finished' && second.state.status === 'finished');
+  assert.match(host.state.game.endReason, /Not enough players/);
+  assert.equal(host.state.game.standings.length, 3, 'whoever left keeps their money on the board');
+  const { body } = await api('/history', { token: third.token });
+  assert.equal(body.games.length, 1);
+  assert.equal(body.games[0].rounds_played, 1);
+  for (const p of t.people) p.socket.close();
+});
+
+test('two taps in the same moment are one guess', async () => {
+  const t = await table(4, 'twice', { wrongGuessRule: 'reshuffle', maxMissesPerTurn: 0 });
+  const { round } = t.room;
+  const p = t.people.find((x) => x.id === round.seekerId);
+  const wrong = p.state.round.candidates.filter((id) => round.hands[id] !== 1);
+  const { turn } = p.state.round;
+  const [a, b] = await Promise.all([p.emit('game:guess', { accusedId: wrong[0], turn }), p.emit('game:guess', { accusedId: wrong[1], turn })]);
+  assert.ok(a.ok);
+  assert.equal(b.ok, false);
+  assert.match(b.error, /already over/);
+  assert.equal(round.misses, 1);
+  for (const x of t.people) x.socket.close();
+});
+
+test('if the host disappears, someone stands in, and the host gets the room back', async () => {
+  const people = await Promise.all(['gone_1', 'gone_2', 'gone_3'].map(player));
+  const [host, second, third] = people;
+  const { code } = await host.emit('room:create', { config: { ...defaultConfig(), turnSeconds: 0 } });
+  for (const p of [second, third]) await p.emit('room:join', { code });
+  app.rooms.timing.hostAwayMs = 60;
+  host.socket.close();
+  await until(() => second.state.hostId === second.id && third.state.hostId === second.id);
+  assert.ok((await second.emit('game:start')).ok, 'the lobby is not stuck without the host');
+  const back = connect(base, { auth: { token: host.token }, transports: ['websocket'], forceNew: true });
+  back.on('room:state', (s) => { host.state = s; });
+  await until(() => second.state.hostId === host.id && host.state.hostId === host.id);
+  assert.equal((await second.emit('game:end')).ok, false, 'the stand-in is a guest again');
+  // Somebody who leaves is not waited for.
+  await new Promise((r) => back.emit('room:leave', {}, r));
+  await until(() => second.state.hostId !== host.id);
+  app.rooms.timing.hostAwayMs = 45_000;
+  back.close();
+  for (const p of people) p.socket.close();
+});

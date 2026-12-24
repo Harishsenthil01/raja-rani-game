@@ -7,9 +7,10 @@ import { GameError } from './game/engine.js';
  * so other phones never receive that audio at all.
  */
 export class Voice {
-  constructor({ rooms, emitToUser }) {
+  /** `channel` goes in front of the event names, so every game has a voice line of its own. */
+  constructor({ rooms, emitToUser, channel = '' }) {
     this.rooms = rooms;
-    this.emitToUser = emitToUser;
+    this.emitToUser = (userId, event, payload) => emitToUser(userId, channel + event, payload);
     this.live = new Map(); // userId -> { code, to: userId | null }
   }
 

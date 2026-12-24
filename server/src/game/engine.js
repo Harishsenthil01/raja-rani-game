@@ -33,11 +33,13 @@ export function dealRound({ number, playerIds, config, rng = Math.random }) {
     hands,
     revealed: { [seekerId]: 0 }, // The first role always announces itself.
     step: 0,
+    turn: 1, // goes up with every move, so a second or late tap can't count for the next one
     seekerId,
     cleared: [],
     misses: 0,
     penalties: {},
     forfeits: {}, // userId -> true: ran out of time (or misses) and scores 0 this round
+    missedOut: {}, // userId -> true: it was the misses, not the time
     stats: {},
     log: [{ kind: 'deal', seekerId, role: 0, at: Date.now() }],
     phase: 'reveal',
@@ -68,6 +70,8 @@ function holderOf(round, index) {
   return round.seats.find((uid) => round.hands[uid] === index);
 }
 
+export const turnOf = (round) => round.turn ?? 0; // a round saved by an older version has none yet
+
 function advance(round, foundId) {
   round.revealed[foundId] = round.step + 1;
   round.step += 1;
@@ -83,11 +87,14 @@ function advance(round, foundId) {
 /**
  * Apply the seeker's accusation. Mutates `round` and returns the public events it produced.
  * cause: 'player' | 'timeout' | 'forced'
+ * turn: the turn the player was looking at (older apps don't send it, and are not checked)
  */
-export function applyGuess(round, { seekerId, accusedId, config, rng = Math.random, cause = 'player' }) {
+export function applyGuess(round, { seekerId, accusedId, config, rng = Math.random, cause = 'player', turn }) {
   if (round.phase !== 'seeking') throw new GameError('It is not time to guess.');
   if (seekerId !== round.seekerId) throw new GameError('It is not your turn.');
+  if (turn !== undefined && Number(turn) !== turnOf(round)) throw new GameError('That turn is already over.');
   if (!candidates(round).includes(accusedId)) throw new GameError('You cannot pick that player.');
+  round.turn = turnOf(round) + 1;
 
   const step = round.step;
   const target = step + 1;
@@ -124,12 +131,13 @@ export function applyGuess(round, { seekerId, accusedId, config, rng = Math.rand
     }
 
     if (config.maxMissesPerTurn > 0 && round.misses >= config.maxMissesPerTurn) {
-      // Too many misses: the seeker scores 0 this round, the target is revealed and the chain moves on.
+      // Too many misses: whoever made the last wrong guess scores 0 this round, the target is revealed and
+      // the chain moves on. After a swap the accused holds the seeker's card, but they guessed nothing wrong.
       const found = holderOf(round, target);
-      const giveUpSeeker = round.seekerId;
-      (round.forfeits ??= {})[giveUpSeeker] = true;
+      (round.forfeits ??= {})[seekerId] = true;
+      (round.missedOut ??= {})[seekerId] = true;
       advance(round, found);
-      events.push({ kind: 'giveup', seekerId: giveUpSeeker, accusedId: found, seekerRole: step, targetRole: target, at: Date.now() });
+      events.push({ kind: 'giveup', seekerId, accusedId: found, seekerRole: step, targetRole: target, at: Date.now() });
     }
   }
 
@@ -148,6 +156,7 @@ export function applyTimeout(round) {
   const found = holderOf(round, step + 1);
   bump(round, seekerId, 'wrong');
   (round.forfeits ??= {})[seekerId] = true;
+  round.turn = turnOf(round) + 1;
   advance(round, found);
   const ev = { kind: 'timeout', seekerId, accusedId: found, seekerRole: step, targetRole: step + 1, at: Date.now() };
   round.log.push(ev);
@@ -169,6 +178,7 @@ export function roundResults(round) {
         roleAmount: role.amount,
         penalty,
         forfeit,
+        missedOut: forfeit && !!round.missedOut?.[uid],
         earned: forfeit ? 0 : role.amount - penalty,
         correct: round.stats[uid]?.correct ?? 0,
         wrong: round.stats[uid]?.wrong ?? 0,
@@ -192,6 +202,7 @@ export function viewRound(round, viewerId) {
     myRole: viewerId in round.hands ? round.hands[viewerId] : null,
     revealed: done ? { ...round.hands } : { ...round.revealed },
     step: round.step,
+    turn: turnOf(round),
     seekerId: round.seekerId,
     targetRole: done ? null : round.step + 1,
     candidates: isSeeker ? candidates(round) : [],
