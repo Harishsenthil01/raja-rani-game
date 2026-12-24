@@ -7,7 +7,8 @@ import { sanitizeConfig, buildDeck, LIMITS } from './game/config.js';
 import { dealRound, applyGuess, applyTimeout, forcedCandidate, candidates, roundResults, viewRound, GameError } from './game/engine.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
-const DEFAULT_TIMING = { revealMs: 5000, forcedMs: 2200, awayTurnSeconds: 20 };
+const DEFAULT_TIMING = { revealMs: 5000, forcedMs: 2200, awayTurnSeconds: 20, hostAwayMs: 45_000 };
+const TOO_FEW = 'Not enough players left to continue.';
 
 export const normalizeCode = (c) => String(c ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
 
@@ -123,7 +124,7 @@ export class RoomManager {
     const room = this.roomOf(userId);
     if (room) {
       this.emitToUser(userId, 'room:state', this.stateFor(room, userId));
-      if (this.online.get(userId) === 1) this.exclusive(() => { this.arm(room, { keepDeadline: true }); this.broadcast(room); });
+      if (this.online.get(userId) === 1) this.presenceChanged(room, userId);
     } else {
       this.emitToUser(userId, 'room:none', {});
     }
@@ -134,7 +135,40 @@ export class RoomManager {
     if (n > 0) return this.online.set(userId, n);
     this.online.delete(userId);
     const room = this.roomOf(userId);
-    if (room) this.exclusive(() => { this.arm(room, { keepDeadline: true }); this.broadcast(room); });
+    if (room) this.presenceChanged(room, userId);
+  }
+
+  presenceChanged(room, userId) {
+    this.exclusive(() => {
+      if (this.rooms.get(room.code) !== room) return;
+      this.hostBack(room, userId);
+      this.arm(room, { keepDeadline: true });
+      this.watchHost(room);
+      this.broadcast(room);
+    });
+  }
+
+  /** If the host drops out for a while, someone who is here stands in, so nobody gets stuck. */
+  watchHost(room) {
+    const here = this.activePlayers(room).filter((p) => this.isOnline(p.userId));
+    if (this.isOnline(room.hostId) || !here.length) return this.clearTimer(room, 'host');
+    if (this.timers.has(`${room.code}:host`)) return;
+    this.setTimer(room, 'host', this.timing.hostAwayMs, () => {
+      const next = this.activePlayers(room).find((p) => this.isOnline(p.userId));
+      if (this.isOnline(room.hostId) || !next) return;
+      room.hostWas ??= room.hostId;
+      room.hostId = next.userId;
+      this.touch(room);
+    });
+  }
+
+  /** A host who only lost the connection, or was in another app, is host again on coming back. */
+  hostBack(room, userId) {
+    if (room.hostWas !== userId || !this.isOnline(userId)) return;
+    delete room.hostWas;
+    if (room.hostId === userId) return;
+    room.hostId = userId;
+    this.touch(room);
   }
 
   // ---------- accounts & saving
@@ -220,6 +254,7 @@ export class RoomManager {
       if (existing) existing.left = false; // rejoining mid-round after leaving
       else room.players.push({ userId: user.id, username: user.username, joinedAt: Date.now() });
       this.userRoom.set(user.id, code);
+      this.watchHost(room);
       this.touch(room);
       return code;
     });
@@ -244,11 +279,13 @@ export class RoomManager {
 
     const remaining = this.activePlayers(room);
     if (remaining.length === 0) return this.closeRoom(room);
+    if (room.hostWas === userId) delete room.hostWas;
     if (room.hostId === userId) {
       const next = remaining.find((p) => this.isOnline(p.userId)) ?? remaining[0];
       room.hostId = next.userId;
     }
     if (room.status === 'playing') this.arm(room, { keepDeadline: true });
+    this.watchHost(room);
     this.touch(room);
   }
 
@@ -285,6 +322,7 @@ export class RoomManager {
       if (idx === -1) throw new GameError('That player is not in the room.');
       room.players.splice(idx, 1);
       room.kicked.push(targetId);
+      if (room.hostWas === targetId) delete room.hostWas;
       this.userRoom.delete(targetId);
       this.emitToUser(targetId, 'room:kicked', { code: room.code });
       this.touch(room);
@@ -392,11 +430,12 @@ export class RoomManager {
     await this.afterMove(room);
   }
 
-  guess(user, accusedId) {
+  /** `turn` is the turn the player was looking at, so that a double tap counts once. */
+  guess(user, accusedId, turn) {
     return this.exclusive(async () => {
       const room = this.requireRoom(user.id);
       if (room.status !== 'playing' || !room.round) throw new GameError('No round is being played.');
-      applyGuess(room.round, { seekerId: user.id, accusedId: Number(accusedId), config: room.game.config, cause: 'player' });
+      applyGuess(room.round, { seekerId: user.id, accusedId: Number(accusedId), config: room.game.config, cause: 'player', turn });
       await this.afterMove(room);
     });
   }
@@ -422,7 +461,7 @@ export class RoomManager {
 
     room.players = room.players.filter((p) => !p.left); // drop players who left mid-round
     const enough = this.activePlayers(room).length >= LIMITS.minPlayers;
-    if (game.history.length >= game.totalRounds || !enough) await this.finishGame(room, enough ? null : 'Not enough players left to continue.');
+    if (game.history.length >= game.totalRounds || !enough) await this.finishGame(room, enough ? null : TOO_FEW);
     else room.status = 'round_end';
   }
 
@@ -450,6 +489,11 @@ export class RoomManager {
       const hostAway = !this.isOnline(room.hostId);
       if (room.hostId !== user.id && !hostAway) throw new GameError('Waiting for the host to start the next round.');
       if (room.status !== 'round_end') throw new GameError('The round is not over yet.');
+      if (this.activePlayers(room).length < LIMITS.minPlayers) {
+        // Someone left while the results were on screen: the money so far decides.
+        await this.finishGame(room, TOO_FEW);
+        return this.touch(room);
+      }
       await this.dealNext(room);
     });
   }

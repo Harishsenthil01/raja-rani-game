@@ -10,6 +10,7 @@ import { RoomManager } from './rooms.js';
 import { Voice } from './voice.js';
 import { GameError } from './game/engine.js';
 import { defaultConfig, sanitizeConfig, WRONG_GUESS_RULES, ICONS, COLORS, LIMITS } from './game/config.js';
+import { createGames, rajaRaniSummary } from './games/index.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -37,20 +38,26 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
   const server = http.createServer(app);
   const io = new Server(server, { cors: { origin: allowOrigin } });
 
-  const rooms = new RoomManager({
-    store,
-    timing,
-    emitToUser: (userId, event, payload) => io.to(`user:${userId}`).emit(event, payload),
-  });
+  const emitToUser = (userId, event, payload) => io.to(`user:${userId}`).emit(event, payload);
+  const rooms = new RoomManager({ store, timing, emitToUser });
   // Close the raw connection (not a polite disconnect): the app then reconnects, is refused, and shows sign-in.
   // A short wait lets the reply that explains why reach the phone first.
-  rooms.onAccountGone = (userId) => {
+  const onAccountGone = (userId) => {
     setTimeout(() => {
       for (const id of [...(io.sockets.adapter.rooms.get(`user:${userId}`) ?? [])]) io.sockets.sockets.get(id)?.conn.close();
     }, 300).unref();
   };
+  rooms.onAccountGone = onAccountGone;
   const restored = await rooms.restore();
-  const voice = new Voice({ rooms, emitToUser: (userId, event, payload) => io.to(`user:${userId}`).emit(event, payload) });
+  // The other games on Retro Game, each in its own folder (see games/index.js).
+  const games = await createGames({ store, emitToUser, timing, onAccountGone });
+  const voice = new Voice({ rooms, emitToUser });
+  // Every game gets the same voice chat, kept to its own room.
+  for (const g of games) {
+    g.voice = new Voice({ rooms: g.rooms, emitToUser, channel: `${g.id}:` });
+    g.rooms.onSeat = (userId) => g.voice.drop(userId);
+    await g.rooms.restore();
+  }
   // Voice connects phones directly. STUN finds a route on most networks; set TURN_URL (+ username/credential)
   // to relay audio for players behind strict mobile or office networks.
   const iceServers = [{ urls: (process.env.STUN_URLS || 'stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302').split(',') }];
@@ -62,6 +69,7 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
     Promise.resolve(fn(req, res)).catch((e) => {
       if (e instanceof HttpError) return res.status(e.status).json({ error: e.message });
       if (e instanceof GameError) return res.status(400).json({ error: e.message });
+      if (e.expose) return res.status(e.status ?? 400).json({ error: e.message });
       console.error(e);
       res.status(500).json({ error: 'Something went wrong. Please try again.' });
     });
@@ -77,18 +85,40 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
     res.json(await auth.login(req.body?.username, req.body?.password));
   }));
 
-  api.get('/meta', (req, res) => res.json({ defaultConfig: defaultConfig(), rules: WRONG_GUESS_RULES, icons: ICONS, colors: COLORS, limits: LIMITS, iceServers }));
+  api.get('/meta', (req, res) => res.json({
+    defaultConfig: defaultConfig(), rules: WRONG_GUESS_RULES, icons: ICONS, colors: COLORS, limits: LIMITS, iceServers,
+    games: Object.fromEntries(games.map((g) => [g.id, { name: g.name, ...g.meta }])),
+  }));
+  const routerFor = (g, add) => { const r = express.Router(); add.call(g, r, wrap); api.use(`/${g.id}`, r); };
+  for (const g of games) routerFor(g, g.publicRoutes);
 
   api.use(auth.middleware);
+  for (const g of games) routerFor(g, g.routes);
+
+  // One code box for every game: say which game a room code belongs to.
+  api.get('/lobby/:code', wrap(async (req, res) => {
+    const own = rooms.lookup(req.params.code, req.user.id);
+    const info = own ? { game: 'raja-rani', ...own } : games.map((g) => g.rooms.lookup(req.params.code, req.user.id)).find(Boolean);
+    if (!info) throw new HttpError(404, 'No room with that code. Check it and try again.');
+    res.json(info);
+  }));
+  // Results in every game, for the Retro Game profile.
+  api.get('/stats', wrap(async (req, res) => {
+    const stats = { 'raja-rani': await rajaRaniSummary(store, req.user.id) };
+    for (const g of games) stats[g.id] = await g.summary(req.user.id);
+    res.json({ games: stats });
+  }));
 
   api.get('/me', wrap(async (req, res) => {
     const user = await store.getUser(req.user.id);
     if (!user) throw new HttpError(401, 'Please sign in again.');
-    res.json({ user: publicUser(user), savedConfig: user.saved_config ?? null, activeRoom: rooms.roomOf(user.id)?.code ?? null });
+    res.json({ user: publicUser(user), savedConfig: user.saved_config ?? null, activeRoom: rooms.roomOf(user.id)?.code ?? null,
+      rooms: Object.fromEntries([['raja-rani', rooms.roomOf(user.id)?.code ?? null], ...games.map((g) => [g.id, g.rooms.roomOf(user.id)?.code ?? null])]) });
   }));
   api.put('/me', wrap(async (req, res) => {
     const result = await auth.rename(req.user.id, req.body?.username);
     await rooms.renameUser(req.user.id, result.user.username);
+    for (const g of games) await g.rooms.renameUser(req.user.id, result.user.username);
     // Reconnecting sockets pick up the new name from the fresh token.
     res.json(result);
   }));
@@ -135,6 +165,13 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
 
   app.use('/api', api);
   app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
+  // A body that is too big or isn't valid never reaches a route: answer in the same shape.
+  app.use('/api', (err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+    if (status === 500) console.error(err);
+    res.status(status).json({ error: status === 413 ? 'That is too large to send.' : status === 500 ? 'Something went wrong. Please try again.' : 'That request could not be read.' });
+  });
 
   // ---------- static client (production build)
   if (fs.existsSync(path.join(clientDir, 'index.html'))) {
@@ -160,6 +197,7 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
     const user = socket.data.user;
     socket.join(`user:${user.id}`);
     rooms.connect(user.id);
+    for (const g of games) g.rooms.connect(user.id);
 
     const handle = (event, fn) =>
       socket.on(event, async (payload, ack) => {
@@ -167,8 +205,9 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
         try {
           reply({ ok: true, ...((await fn(payload ?? {})) ?? {}) });
         } catch (e) {
-          if (!(e instanceof GameError)) console.error(`${event} failed`, e);
-          reply({ ok: false, error: e instanceof GameError ? e.message : 'Something went wrong. Please try again.' });
+          const known = e instanceof GameError || e.expose;
+          if (!known) console.error(`${event} failed`, e);
+          reply({ ok: false, error: known ? e.message : 'Something went wrong. Please try again.' });
         }
       });
 
@@ -178,7 +217,7 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
     handle('room:config', async ({ config }) => ({ config: await rooms.updateConfig(user, config) }));
     handle('room:kick', async ({ userId }) => { await rooms.kick(user, userId); voice.drop(Number(userId)); });
     handle('game:start', () => rooms.start(user));
-    handle('game:guess', ({ accusedId }) => rooms.guess(user, accusedId));
+    handle('game:guess', ({ accusedId, turn }) => rooms.guess(user, accusedId, turn));
     handle('game:next', () => rooms.nextRound(user));
     handle('game:end', () => rooms.endGame(user));
     handle('game:again', () => rooms.playAgain(user));
@@ -187,13 +226,26 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
     handle('voice:status', (payload) => voice.status(user.id, payload));
     voice.sync(user.id);
 
+    for (const g of games) {
+      for (const [event, fn] of Object.entries(g.events(user))) handle(event, fn);
+      handle(`${g.id}:voice:signal`, (payload) => g.voice.signal(user.id, payload));
+      handle(`${g.id}:voice:status`, (payload) => g.voice.status(user.id, payload));
+      g.voice.sync(user.id);
+    }
+
     socket.on('disconnect', () => {
       rooms.disconnect(user.id);
-      if (!rooms.isOnline(user.id)) voice.drop(user.id);
+      for (const g of games) g.rooms.disconnect(user.id);
+      if (rooms.isOnline(user.id)) return;
+      voice.drop(user.id);
+      for (const g of games) g.voice.drop(user.id);
     });
   });
 
-  const sweeper = setInterval(() => rooms.sweep().catch(console.error), 10 * 60_000);
+  const sweeper = setInterval(() => {
+    rooms.sweep().catch(console.error);
+    for (const g of games) g.sweep().catch(console.error);
+  }, 10 * 60_000);
   sweeper.unref();
 
   return {
@@ -202,11 +254,13 @@ export async function createApp({ dataDir, databaseUrl, timing, clientDir = path
     io,
     store,
     rooms,
+    games: Object.fromEntries(games.map((g) => [g.id, g])),
     restored,
     async close() {
       clearInterval(sweeper);
       io.close();
       await new Promise((r) => server.close(() => r()));
+      for (const g of games) await g.rooms.settled();
       await store.close();
     },
   };

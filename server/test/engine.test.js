@@ -107,6 +107,40 @@ test('max misses: the seeker scores 0 this round', () => {
   assert.equal(r.earned, 0);
 });
 
+test('max misses with swapping: whoever guessed wrong last scores 0, not the player they wrongly accused', () => {
+  const { round, config } = setup('swap', { maxMissesPerTurn: 3 });
+  let guesser, accused;
+  for (let i = 0; i < 3; i++) {
+    guesser = round.seekerId;
+    accused = notHolder(round, 1);
+    applyGuess(round, { seekerId: guesser, accusedId: accused, config });
+  }
+  assert.equal(round.log.at(-1).kind, 'giveup');
+  assert.equal(round.log.at(-1).seekerId, guesser);
+  assert.deepEqual(Object.keys(round.forfeits).map(Number), [guesser]);
+  checkInvariant(round);
+  while (round.phase === 'seeking') applyGuess(round, { seekerId: round.seekerId, accusedId: holder(round, round.step + 1), config });
+  const results = roundResults(round);
+  const of = (id) => results.find((r) => r.userId === id);
+  assert.equal(of(guesser).earned, 0);
+  assert.equal(of(guesser).missedOut, true, 'the result says it was the misses, not the time');
+  assert.equal(of(accused).forfeit, false);
+  assert.equal(of(accused).earned, 1000, 'the wrongly accused holds the Raja now and is paid for it');
+});
+
+test('a second tap for the same turn is refused, in every rule', () => {
+  for (const rule of ['swap', 'reshuffle', 'penalty']) {
+    const { round, config } = setup(rule, { maxMissesPerTurn: 0 });
+    const { turn } = viewRound(round, round.seekerId);
+    applyGuess(round, { seekerId: round.seekerId, accusedId: notHolder(round, 1), config, turn });
+    const before = JSON.stringify(round);
+    assert.throws(() => applyGuess(round, { seekerId: round.seekerId, accusedId: candidates(round)[0], config, turn }), GameError, rule);
+    assert.equal(JSON.stringify(round), before, 'and changes nothing');
+    assert.equal(viewRound(round, round.seekerId).turn, turn + 1);
+    applyGuess(round, { seekerId: round.seekerId, accusedId: candidates(round)[0], config }); // an older app sends no turn
+  }
+});
+
 test('timeout: seeker scores 0, the hunted card is revealed and takes the turn', () => {
   const { round, config } = setup('swap');
   const raja = round.seekerId;
@@ -123,6 +157,7 @@ test('timeout: seeker scores 0, the hunted card is revealed and takes the turn',
   const results = roundResults(round);
   assert.equal(results.find((x) => x.userId === raja).earned, 0, 'the Raja who timed out gets nothing');
   assert.equal(results.find((x) => x.userId === rani).earned, 500, 'everyone else is paid as usual');
+  assert.equal(results.find((x) => x.userId === raja).missedOut, false);
 });
 
 test('random games always terminate with a valid result (all rules)', () => {
