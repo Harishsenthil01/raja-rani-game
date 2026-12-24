@@ -9,7 +9,7 @@ One app and one account for several games. Friends play together from their own 
 | **Paper Bingo** | 2–8 | The school notebook game with the numbers 1 to 25. Take turns calling a number; five lines on your own sheet cross out B-I-N-G-O. |
 | **Ace in Cards** | 2–8 | The South Indian game Ace, also known as Kazhudhai (Donkey), with a full pack of 52 cards. Follow the suit, or cut. The last one holding cards loses the round and gets its penalty card. |
 
-**Version 2.0.0** is the first with all four games. The server in this repository runs at `https://raja-rani-game-r9p6.onrender.com`. The phone app is shared as an APK and isn't part of the public repository. [Releasing](#releasing) has the steps for the next version.
+**Version 2.0.0** is the first with all four games. The server in this repository runs at `https://raja-rani-game-r9p6.onrender.com`. This repository holds everything that makes the app: the server, the website and the React Native phone app in `mobile/`. The finished APK is shared by itself. [Releasing](#releasing) has the steps for the next version.
 
 ## Quick start
 
@@ -230,7 +230,7 @@ Nothing here happens by itself. Do the steps in this order, because the new app 
 
 **1. Test.** `npm test` must pass.
 
-**2. Put the server code on GitHub.** The Render service `raja-rani-game` is connected to the repository `Harishsenthil01/raja-rani-game`. That repository is public. The phone app, the APKs, the signing key and the local database are left out by `.gitignore`; keep it that way.
+**2. Put the code on GitHub.** The Render service `raja-rani-game` is connected to the repository [Harishsenthil01/retro-game](https://github.com/Harishsenthil01/retro-game) (called `raja-rani-game` until 24 December 2026). It is public and holds the server, the website and the phone app. The signing key (`mobile/credentials/`), the local database (`server/data/`) and the APKs are left out by `.gitignore`; keep it that way.
 
 If this folder has fallen behind GitHub, for example after an upload through the website, join them first. No file changes, here or there:
 
@@ -258,7 +258,7 @@ If the push is refused because git is signed in with another GitHub account, upl
 git ls-files -co --exclude-standard | rsync -a --files-from=- ./ ~/Desktop/retro-game-upload/
 ```
 
-On GitHub, signed in as the owner, choose **Add file → Upload files** and drag in everything from that folder. Below it choose **Create a new branch**, and merge the pull request when everything is there: Render deploys whatever arrives on `main`, and this way it never gets half of it. Never drag in the project folder itself: it also holds the local database and the signing key.
+On GitHub, signed in as the owner, choose **Add file → Upload files** and drag in everything from that folder, at most 100 files at a time. Below it choose **Create a new branch**, and merge the pull request when everything is there: Render deploys whatever arrives on `main`, and this way it never gets half of it. Never drag in the project folder itself: it also holds the local database and the signing key.
 
 **3. Deploy.** On [dashboard.render.com](https://dashboard.render.com) open `raja-rani-game` → **Events** and see whether the deploy has started by itself. If not: **Manual Deploy → Deploy latest commit**. The new database tables are created on the first start; existing accounts, games and scores stay as they are. Check that `https://raja-rani-game-r9p6.onrender.com/api/health` answers.
 
@@ -371,4 +371,4 @@ npm test
 ROUNDS=40 node --test --test-timeout=600000 server/test/rounds.test.js
 ```
 
-`mobile/test/walkthrough.py` taps through an installed Android app. It still follows the 1.2.0 screens and has to be adapted when the next APK is built.
+**Looking at it.** Two tools in `.claude/skills/retro-game/scripts/` play on real screens: `many-phones.mjs` opens as many phones as a match needs in a browser and finds text that is cut off or covered, and `emulator.mjs` taps through the installed app on the Android emulator. (`mobile/test/walkthrough.py` is the older one, for the screens of 1.2.0.)
