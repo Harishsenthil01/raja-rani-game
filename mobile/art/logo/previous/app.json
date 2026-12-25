@@ -1,0 +1,104 @@
+{
+  "expo": {
+    "name": "Retro Game",
+    "slug": "raja-rani",
+    "scheme": "rajarani",
+    "version": "2.0.0",
+    "orientation": "default",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#081b1f",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.rajarani.game",
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsArbitraryLoads": true,
+          "NSAllowsLocalNetworking": true
+        }
+      },
+      "requireFullScreen": true,
+      "buildNumber": "6"
+    },
+    "android": {
+      "package": "com.rajarani.game",
+      "versionCode": 6,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0e2f36"
+      },
+      "blockedPermissions": [
+        "android.permission.CAMERA",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.USE_BIOMETRIC",
+        "android.permission.USE_FINGERPRINT",
+        "android.permission.WRITE_EXTERNAL_STORAGE"
+      ],
+      "allowBackup": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png",
+      "bundler": "metro"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-font",
+      "expo-secure-store",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 200,
+          "backgroundColor": "#081b1f"
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ],
+      [
+        "@config-plugins/react-native-webrtc",
+        {
+          "microphonePermission": "Retro Game uses the microphone only while your mic button is on, so the other players can hear you.",
+          "cameraPermission": "Retro Game does not use the camera."
+        }
+      ],
+      [
+        "expo-screen-orientation",
+        {
+          "initialOrientation": "PORTRAIT_UP"
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Retro Game uses only the picture you choose for a wrestler’s card.",
+          "cameraPermission": false,
+          "microphonePermission": "Retro Game uses the microphone only while your mic button is on, so the other players can hear you."
+        }
+      ],
+      "expo-sqlite",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Retro Game uses the microphone only while your mic button is on, so the other players can hear you.",
+          "enableBackgroundPlayback": false
+        }
+      ],
+      "./plugins/withAndroidWindow",
+      "./plugins/withOwnTextSize",
+      "./plugins/withReleaseSigning"
+    ],
+    "experiments": {
+      "typedRoutes": false
+    },
+    "extra": {
+      "serverUrl": "https://raja-rani-game-r9p6.onrender.com"
+    }
+  }
+}
