@@ -21,9 +21,9 @@ async function signIn(name) {
 }
 
 /** `empty`: the suits each of the others has run out of, as far as the bot has seen. */
-function choose({ hand, table, counts, turnId }, empty) {
+function choose({ hand, pile, table, counts, turnId }, empty) {
   const lead = table.length ? suitOf(table[0].card) : null;
-  const cards = [...playable(hand, lead)].sort((a, b) => strength(a) - strength(b));
+  const cards = [...playable(hand, lead, pile)].sort((a, b) => strength(a) - strength(b));
   if (!lead) {
     const cutters = (suit) => Object.keys(counts).filter((id) => counts[id] && Number(id) !== turnId && empty[id]?.has(suit)).length;
     return cards.sort((a, b) => cutters(suitOf(a)) - cutters(suitOf(b)) || strength(a) - strength(b))[0];
