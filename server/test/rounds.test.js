@@ -3,25 +3,27 @@
 // open the room on a second phone, and walk away in the middle. While they do, every single view the
 // server sends anybody is compared with what is really on the table: nothing hidden gets out, no card is
 // lost or doubled, and the sums are right. In the end everyone sees the same result and finds it in
-// their history.
+// what is added up for them.
 //
 // A longer run, for example 40 matches of each game:  ROUNDS=40 node --test server/test/rounds.test.js
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { io as connect } from 'socket.io-client';
+import { closeSockets, connect } from './sockets.js';
 import { createApp } from '../src/app.js';
 import { defaultConfig } from '../src/game/config.js';
 import { DECK, playable, suitOf } from '../src/games/ace/deck.js';
+import { MODES } from '../src/games/bingo/config.js';
 import { fullLines } from '../src/games/bingo/grid.js';
 
 delete process.env.DATABASE_URL;
 const EXTRA = Number(process.env.ROUNDS ?? 0); // more matches of each game, with random tables
-const quick = { graceMs: 0, awayTurnSeconds: 0.1, hostAwayMs: 120 };
+const quick = { graceMs: 0, hostAwayMs: 120, backMs: 1500 };
 const TIMING = {
-  revealMs: 10, forcedMs: 5, awayTurnSeconds: 0.1, hostAwayMs: 120,
+  revealMs: 10, hostAwayMs: 120, backMs: 1500,
   wwe: { dealMs: 8, revealMs: 2, cardMs: 0, ...quick },
+  cricket: { dealMs: 8, revealMs: 2, cardMs: 0, ...quick },
   bingo: { startMs: 8, callMs: 2, lineMs: 1, winMs: 1, ...quick },
-  ace: { dealMs: 8, outMs: 1, cutMs: 1, resultMs: 30, idleTurnSeconds: 0.04, goneTurnSeconds: 0.01, ...quick },
+  ace: { dealMs: 8, outMs: 1, cutMs: 1, resultMs: 30, ...quick },
 };
 const TURN = 0.2; // seconds: a host can't choose less than 10, but a test can
 
@@ -44,7 +46,7 @@ const VIEWS = {
     if (view.game) for (const [id, total] of Object.entries(view.game.totals)) assert.equal(total, view.game.history.reduce((n, h) => n + (h.results.find((r) => r.userId === Number(id))?.earned ?? 0), 0), 'a total is not the sum of its rounds');
     const { round } = room;
     if (!view.round) return;
-    same(Object.values(round.hands).sort(), round.deck.map((_, i) => i), 'a role twice, or missing');
+    same([...Object.values(round.hands), ...round.gone].sort(), round.deck.map((_, i) => i), 'a role twice, or missing');
     assert.equal(view.round.myRole, round.hands[me] ?? null, 'not their own role');
     if (round.phase === 'done') return;
     for (const [id, role] of Object.entries(view.round.revealed)) assert.ok(role <= round.step && round.hands[id] === role, 'a hidden role was shown');
@@ -60,8 +62,8 @@ const VIEWS = {
   bingo({ match }, me, { match: view }) {
     if (!match) return;
     assert.equal(new Set(view.called).size, view.called.length, 'a number was called twice');
-    same([...view.mine.grid].sort((a, b) => a - b), Array.from({ length: 25 }, (_, i) => i + 1), 'a sheet without all 25 numbers');
-    if (!match.out.some((o) => o.userId === me)) same([...view.mine.lines].sort((a, b) => a - b), fullLines(view.mine.grid, view.called, 5), 'wrong lines');
+    same([...view.mine.grid].sort((a, b) => a - b), Array.from({ length: view.mode.numbers }, (_, i) => i + 1), 'a sheet without all its numbers');
+    if (!match.out.some((o) => o.userId === me)) same([...view.mine.lines].sort((a, b) => a - b), fullLines(view.mine.grid, view.called, view.mode.size), 'wrong lines');
     const sent = JSON.stringify(view);
     for (const id of match.seats) if (id !== me && !match.result?.winnerIds.includes(id)) assert.ok(!sent.includes(JSON.stringify(match.grids[id])), 'somebody else’s sheet was sent');
   },
@@ -77,6 +79,7 @@ const VIEWS = {
     for (const r of log) assert.ok(view.penalties[r.loserId].includes(r.round), 'the wrong player got a penalty card');
   },
 };
+VIEWS.cricket = VIEWS.wwe;
 
 // ---------- the games, as somebody's phone sees them
 //   mine   it is their turn, and this is it;  move  something they may do;  wrong  something they may not
@@ -89,13 +92,11 @@ const GAMES = {
       const more = ['Guard', 'Cook', 'Poet', 'Spy'].slice(0, Math.max(0, n - 5)).map((name) => ({ id: name, name, amount: 50, enabled: true }));
       return { ...base, roles: [...base.roles.slice(0, 4), ...more, base.roles[4]], maxPlayers: n, rounds: 3, wrongGuessRule: pick(['swap', 'reshuffle', 'penalty']), maxMissesPerTurn: pick([0, 1, 3]) };
     },
-    mine: (s, me) => s.status === 'playing' && s.round.phase === 'seeking' && s.round.seekerId === me && s.round.candidates.length > 1 && `${s.round.number}.${s.round.turn}`,
+    mine: (s, me) => s.status === 'playing' && s.round.phase === 'seeking' && s.round.seekerId === me && s.round.candidates.length > 0 && `${s.round.number}.${s.round.turn}`,
     move: (s) => ['game:guess', { accusedId: pick(s.round.candidates), turn: s.round.turn }],
     wrong: (s, me) => (s.round ? ['game:guess', pick([{ accusedId: me }, { accusedId: 1e9 }, {}, { accusedId: s.round.candidates[0] ?? me, turn: s.round.turn - 1 }])] : null),
     host: (s) => (s.status === 'round_end' ? ['game:next', {}] : null),
     result: (s) => s.game.standings,
-    history: async (p) => (await api('/history', p)).games.map((g) => g.id),
-    id: (room) => room.game.id,
   },
   wwe: {
     sizes: [2, 3, 5, 8],
@@ -106,25 +107,32 @@ const GAMES = {
   },
   bingo: {
     sizes: [2, 3, 4, 5, 8],
-    config: (n) => ({ maxPlayers: n, tieRule: pick(['shared', 'lines', 'caller']), starter: pick(['random', 'first']) }),
+    config: (n) => ({ maxPlayers: n, mode: pick(MODES).id, tieRule: pick(['shared', 'lines', 'caller']), starter: pick(['random', 'first']) }),
+    // Everybody fills in a sheet and gets ready. One of them does it like app 2.0.0, which has no sheets.
+    prepare: (i) => (i === 1 ? [['bingo:ready', { ready: true }]] : [['bingo:sheet', { way: 'random' }], ['bingo:ready', { ready: true, mode: undefined }]]),
     mine: (s, me) => s.match?.phase === 'choose' && s.match.callerId === me && s.match.turn,
-    move: ({ match }) => ['bingo:call', { number: pick(Array.from({ length: 25 }, (_, i) => i + 1).filter((n) => !match.called.includes(n))), turn: match.turn }],
-    wrong: ({ match }) => (match ? ['bingo:call', pick([{ number: match.called[0] ?? 0, turn: match.turn }, { number: 26, turn: match.turn }, { number: '7', turn: match.turn }, { number: 5, turn: match.turn - 1 }, {}])] : null),
+    move: ({ match }) => ['bingo:call', { number: pick(Array.from({ length: match.mode.numbers }, (_, i) => i + 1).filter((n) => !match.called.includes(n))), turn: match.turn }],
+    wrong: ({ match }) => (match ? ['bingo:call', pick([{ number: match.called[0] ?? 0, turn: match.turn }, { number: match.mode.numbers + 1, turn: match.turn }, { number: '7', turn: match.turn }, { number: 5, turn: match.turn - 1 }, {}])] : null),
   },
   ace: {
     sizes: [2, 3, 5, 8],
     config: (n) => ({ maxPlayers: n, rounds: 2, limit: pick(['none', 'cards', 'set']), limitCards: 1, atLimit: pick(['out', 'end']) }),
     mine: (s, me) => s.match?.phase === 'play' && s.match.turnId === me && s.match.turn,
-    move: ({ match }) => ['ace:play', { card: pick(playable(match.hand, match.table.length ? suitOf(match.table[0].card) : null)), turn: match.turn }],
+    move: ({ match }) => ['ace:play', { card: pick(playable(match.hand, match.table.length ? suitOf(match.table[0].card) : null, match.pile)), turn: match.turn }],
     wrong: ({ match }) => (match ? ['ace:play', pick([{ card: DECK.find((c) => !match.hand.includes(c)), turn: match.turn }, { card: match.hand[0], turn: match.turn - 1 }, { card: 'ZZ', turn: match.turn }, {}])] : null),
     host: ({ match }) => (match?.phase === 'result' && chance(0.5) ? ['ace:next', { turn: match.turn }] : null),
   },
 };
+// Cricket Cards is played at the table of WWE Cards, with IPL or with ODI cards.
+GAMES.cricket = {
+  ...GAMES.wwe,
+  config: (n) => ({ ...GAMES.wwe.config(n), setId: pick([1, 2]) }),
+  move: (s) => ['cricket:pick', GAMES.wwe.move(s)[1]],
+  wrong: (s) => { const w = GAMES.wwe.wrong(s); return w && ['cricket:pick', w[1]]; },
+};
 for (const [id, g] of Object.entries(GAMES)) {
   g.names ??= Object.fromEntries(['state', 'none', 'create', 'join', 'leave', 'start'].map((e) => [e, `${id}:${e}`]));
   g.result ??= (s) => s.match.result;
-  g.history ??= async (p) => (await api(`/${id}/history`, p)).matches.map((m) => m.id);
-  g.id ??= (room) => room.matchId;
 }
 const managerOf = (id) => (id === 'raja' ? app.rooms : app.games[id].rooms);
 
@@ -143,7 +151,7 @@ before(async () => {
     };
   }
 });
-after(() => { console.error = loud; return app.close(); });
+after(() => { console.error = loud; closeSockets(); return app.close(); });
 
 async function api(url, { token } = {}, body) {
   const res = await fetch(`${base}/api${url}`, { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json', 'x-forwarded-for': `10.0.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}`, ...(token && { authorization: `Bearer ${token}` }) }, body: body && JSON.stringify(body) });
@@ -185,6 +193,7 @@ async function playMatch(id, size) {
   const { code } = made;
   for (const r of await Promise.all(rest.map((p) => ask(any(p), [g.names.join, { code: ` ${code.toLowerCase()} ` }])))) assert.ok(r.ok, r.error);
   assert.equal((await ask(any(rest[0]), [g.names.start])).ok, false, 'only the host starts');
+  for (const [i, p] of people.entries()) for (const step of g.prepare?.(i) ?? []) assert.equal((await ask(any(p), step)).ok, true, 'could not get ready');
   const room = rooms.rooms.get(code);
   room.config.turnSeconds = TURN;
 
@@ -215,6 +224,8 @@ async function playMatch(id, size) {
         setTimeout(() => phone(p).catch((e) => note(`${id}: could not come back: ${e.message}`)), 30 + Math.random() * 150);
         return;
       }
+      // They let two turns run out, and are asked whether they are still there. One tap says yes.
+      if (view.players.find((x) => x.userId === p.id)?.missing?.why === 'idle') await ask(s, ['presence', { at: id === 'raja' ? 'raja-rani' : id }]);
       const next = view.hostId === p.id && g.host?.(view);
       if (next) ask(s, next).then((r) => { if (/Something went wrong/.test(r?.error)) note(`${id}: the host could not go on: ${r.error}`); });
       const wrong = chance(0.04) && g.wrong(view, p.id);
@@ -244,7 +255,11 @@ async function playMatch(id, size) {
   assert.deepEqual(stayed.map((p) => p.see[id]?.status), stayed.map(() => 'finished'), 'everyone who stayed sees the end');
   assert.equal(new Set(stayed.map((p) => JSON.stringify(g.result(p.see[id])))).size, 1, 'and the same result');
   await rooms.settled?.();
-  for (const p of people) assert.ok((await g.history(p)).includes(g.id(room)), 'the match is in everyone’s history, also of those who left');
+  // It is added up once for everybody, also for those who left.
+  const played = (await Promise.all(people.map((p) => api('/stats', p)))).map(({ games }) => games[id === 'raja' ? 'raja-rani' : id]);
+  assert.deepEqual(played.map((s) => s.played), people.map(() => 1));
+  const winners = id === 'raja' ? room.game.standings.filter((s) => s.rank === 1).map((s) => s.userId) : room.match.result.winnerIds;
+  assert.deepEqual(played.map((s) => s.wins), people.map((p) => (winners.includes(p.id) ? 1 : 0)));
   for (const p of people) for (const s of p.phones) s.close();
 }
 

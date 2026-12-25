@@ -18,6 +18,29 @@ CREATE TABLE IF NOT EXISTS users (
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower ON users (lower(username));
+-- Since December 2026 an account can also have an email and Google. Accounts from before stay as they are.
+ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL; -- none for somebody who only uses Google
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS photo TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT; -- Google's own number for the person, which never changes
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS preferences JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS session INTEGER NOT NULL DEFAULT 0; -- goes up when everybody has to sign in again
+ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ; -- an empty row: only there so that other people's old matches still add up
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_once ON users (lower(email)) WHERE email_verified;
+CREATE UNIQUE INDEX IF NOT EXISTS users_google_once ON users (google_sub);
+-- What went wrong on a phone, without saying whose phone it was.
+CREATE TABLE IF NOT EXISTS crash_reports (
+  id       SERIAL PRIMARY KEY,
+  at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  app      TEXT NOT NULL,                 -- version of the app
+  system   TEXT NOT NULL,                 -- Android or iOS, and its version
+  screen   TEXT NOT NULL,
+  message  TEXT NOT NULL,
+  stack    TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rooms (
   code       TEXT PRIMARY KEY,
   host_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -59,6 +82,19 @@ CREATE TABLE IF NOT EXISTS round_results (
 );
 CREATE INDEX IF NOT EXISTS round_results_user ON round_results (user_id);
 CREATE INDEX IF NOT EXISTS game_players_user ON game_players (user_id);
+
+-- What every player has done in a game, added up: all that is kept of a match once it is over (platform/gameStore.js).
+-- games, game_players, round_results, matches, match_players and match_rounds hold what was played until 25 December 2026.
+-- It was added up here as well when the server first started after that. Nothing is written to them any more.
+CREATE TABLE IF NOT EXISTS player_totals (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  game    TEXT NOT NULL,
+  played  INTEGER NOT NULL DEFAULT 0,
+  wins    INTEGER NOT NULL DEFAULT 0,
+  best    INTEGER NOT NULL DEFAULT 0,
+  stats   JSONB NOT NULL DEFAULT '{}',
+  PRIMARY KEY (user_id, game)
+);
 
 -- Shared by every game on Retro Game except Raja Rani, which keeps its own tables above.
 CREATE TABLE IF NOT EXISTS game_rooms (
@@ -169,21 +205,42 @@ function createStore({ query, exec, close, kind }) {
     },
 
     // ---- users
-    createUser(username, passwordHash) {
+    /** `more`: { email, emailVerified, fullName, photo, googleSub } */
+    createUser(username, passwordHash, { email = null, emailVerified = false, fullName = null, photo = null, googleSub = null } = {}) {
       return one(
-        'INSERT INTO users (username, password_hash) VALUES ($1, $2) RETURNING id, username, created_at',
-        [username, passwordHash],
+        `INSERT INTO users (username, password_hash, email, email_verified, full_name, photo, google_sub, last_login)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now()) RETURNING *`,
+        [username, passwordHash, email, emailVerified, fullName, photo, googleSub],
       );
     },
     findUserByName(username) {
-      return one('SELECT * FROM users WHERE lower(username) = lower($1)', [username]);
+      return one('SELECT * FROM users WHERE lower(username) = lower($1) AND deleted_at IS NULL', [username]);
     },
     getUser(id) {
-      return one('SELECT id, username, saved_config, created_at FROM users WHERE id = $1', [id]);
+      return one('SELECT * FROM users WHERE id = $1 AND deleted_at IS NULL', [id]);
+    },
+    findUserByGoogle(sub) {
+      return one('SELECT * FROM users WHERE google_sub = $1', [sub]);
+    },
+    /** Everybody who has given this address, whoever has proved it first. */
+    findUsersByEmail(email) {
+      return many('SELECT * FROM users WHERE lower(email) = lower($1) ORDER BY email_verified DESC, id LIMIT 5', [email]);
+    },
+    /** Changes some columns of an account. The names come from auth.js, never from a phone. */
+    updateUser(id, changes) {
+      const names = Object.keys(changes);
+      return one(`UPDATE users SET ${names.map((n, i) => `${n} = $${i + 2}`).join(', ')} WHERE id = $1 RETURNING *`, [id, ...names.map((n) => changes[n])]);
+    },
+    /** An address belongs to whoever has proved it, so nobody else keeps it. */
+    dropEmailClaims(email, exceptId) {
+      return query('UPDATE users SET email = NULL WHERE lower(email) = lower($1) AND NOT email_verified AND id <> $2', [email, exceptId]);
+    },
+    savePreferences(id, preferences) {
+      return one('UPDATE users SET preferences = preferences || $2::jsonb WHERE id = $1 RETURNING preferences', [id, JSON.stringify(preferences)]);
     },
     /** Which of these accounts still exist. */
     async existingUsers(ids) {
-      return new Set((await many('SELECT id FROM users WHERE id = ANY($1::int[])', [ids])).map((r) => r.id));
+      return new Set((await many('SELECT id FROM users WHERE id = ANY($1::int[]) AND deleted_at IS NULL', [ids])).map((r) => r.id));
     },
     renameUser(id, username) {
       return one('UPDATE users SET username = $2 WHERE id = $1 RETURNING id, username, created_at', [id, username]);
@@ -191,6 +248,32 @@ function createStore({ query, exec, close, kind }) {
     /** Removes the account and, through the foreign keys, its scores. */
     deleteUser(id) {
       return query('DELETE FROM users WHERE id = $1', [id]);
+    },
+    /**
+     * Somebody deletes their own account. Everything about them goes. In old matches that others played as well, from
+     * the time when they were kept, "Deleted player" takes the place of the name; matches nobody else is left of go too.
+     */
+    async closeUser(id) {
+      const me = Number(id);
+      if (!Number.isInteger(me)) return;
+      // One string of statements is one transaction: all of it happens, or nothing.
+      await exec(`
+        DELETE FROM player_totals WHERE user_id = ${me};
+        UPDATE game_players SET username = 'Deleted player' WHERE user_id = ${me};
+        UPDATE match_players SET username = 'Deleted player' WHERE user_id = ${me};
+        UPDATE users SET username = '#' || id, password_hash = NULL, saved_config = NULL, email = NULL, email_verified = false,
+          full_name = NULL, photo = NULL, google_sub = NULL, last_login = NULL, preferences = '{}', session = session + 1, deleted_at = now()
+          WHERE id = ${me};
+        DELETE FROM games g WHERE EXISTS (SELECT 1 FROM game_players p WHERE p.game_id = g.id AND p.user_id = ${me})
+          AND NOT EXISTS (SELECT 1 FROM game_players p JOIN users u ON u.id = p.user_id WHERE p.game_id = g.id AND u.deleted_at IS NULL);
+        DELETE FROM matches m WHERE EXISTS (SELECT 1 FROM match_players p WHERE p.match_id = m.id AND p.user_id = ${me})
+          AND NOT EXISTS (SELECT 1 FROM match_players p JOIN users u ON u.id = p.user_id WHERE p.match_id = m.id AND u.deleted_at IS NULL);
+      `);
+    },
+    /** The newest 500 are kept. */
+    async saveCrash({ app, system, screen, message, stack }) {
+      await query('INSERT INTO crash_reports (app, system, screen, message, stack) VALUES ($1, $2, $3, $4, $5)', [app, system, screen, message, stack]);
+      await query('DELETE FROM crash_reports WHERE id <= (SELECT max(id) - 500 FROM crash_reports)');
     },
     saveUserConfig(id, config) {
       return query('UPDATE users SET saved_config = $2 WHERE id = $1', [id, JSON.stringify(config)]);
@@ -215,108 +298,5 @@ function createStore({ query, exec, close, kind }) {
       return Boolean(await one('SELECT 1 AS x FROM rooms WHERE code = $1 UNION ALL SELECT 1 FROM game_rooms WHERE code = $1 LIMIT 1', [code]));
     },
 
-    // ---- games & history
-    async createGame({ roomCode, hostId, config, totalRounds, players }) {
-      // One statement, so a failure never leaves a half-saved game behind.
-      const g = await one(
-        `WITH g AS (INSERT INTO games (room_code, host_id, config, total_rounds) VALUES ($1, $2, $3, $4) RETURNING id),
-              p AS (INSERT INTO game_players (game_id, user_id, username)
-                    SELECT g.id, u.id, x.username FROM g, jsonb_to_recordset($5::jsonb) AS x("userId" int, username text)
-                      JOIN users u ON u.id = x."userId")
-         SELECT id FROM g`,
-        [roomCode, hostId, JSON.stringify(config), totalRounds, JSON.stringify(players.map(({ userId, username }) => ({ userId, username })))],
-      );
-      return g.id;
-    },
-    addGamePlayer(gameId, { userId, username }) {
-      return query(
-        'INSERT INTO game_players (game_id, user_id, username) SELECT $1::int, u.id, $3::text FROM users u WHERE u.id = $2::int ON CONFLICT DO NOTHING',
-        [gameId, userId, username],
-      );
-    },
-    async saveRound(gameId, roundNumber, results, totals) {
-      for (const r of results) {
-        await query(
-          `INSERT INTO round_results (game_id, round_number, user_id, role_name, role_index, role_amount, penalty, earned, correct, wrong)
-           SELECT $1::int,$2::int,u.id,$4::text,$5::int,$6::int,$7::int,$8::int,$9::int,$10::int
-             FROM users u WHERE u.id = $3::int ON CONFLICT DO NOTHING`,
-          [gameId, roundNumber, r.userId, r.roleName, r.roleIndex, r.roleAmount, r.penalty, r.earned, r.correct, r.wrong],
-        );
-      }
-      for (const [userId, total] of Object.entries(totals)) {
-        await query('UPDATE game_players SET total = $3 WHERE game_id = $1 AND user_id = $2', [gameId, Number(userId), total]);
-      }
-      await query('UPDATE games SET rounds_played = $2 WHERE id = $1', [gameId, roundNumber]);
-    },
-    async finishGame(gameId, standings) {
-      for (const s of standings) {
-        await query('UPDATE game_players SET total = $3, rank = $4 WHERE game_id = $1 AND user_id = $2', [gameId, s.userId, s.total, s.rank]);
-      }
-      const winner = standings.find((s) => s.rank === 1);
-      await query('UPDATE games SET ended_at = now(), winner_id = (SELECT id FROM users WHERE id = $2) WHERE id = $1', [gameId, winner?.userId ?? null]);
-    },
-
-    listGames(userId, limit = 50) {
-      return many(
-        `SELECT g.id, g.room_code, g.total_rounds, g.rounds_played, g.started_at, g.ended_at,
-                me.total AS my_total, me.rank AS my_rank,
-                w.username AS winner_name, w.total AS winner_total,
-                (SELECT count(*)::int FROM game_players x WHERE x.game_id = g.id) AS player_count
-           FROM game_players me
-           JOIN games g ON g.id = me.game_id
-      LEFT JOIN game_players w ON w.game_id = g.id AND w.user_id = g.winner_id
-          WHERE me.user_id = $1 AND g.rounds_played > 0
-       ORDER BY g.started_at DESC
-          LIMIT $2`,
-        [userId, limit],
-      );
-    },
-    async getGame(gameId, userId) {
-      const member = await one('SELECT 1 AS x FROM game_players WHERE game_id = $1 AND user_id = $2', [gameId, userId]);
-      if (!member) return null;
-      const game = await one(
-        `SELECT g.id, g.room_code, g.config, g.total_rounds, g.rounds_played, g.started_at, g.ended_at, g.winner_id,
-                h.username AS host_name
-           FROM games g LEFT JOIN users h ON h.id = g.host_id WHERE g.id = $1`,
-        [gameId],
-      );
-      const players = await many(
-        'SELECT user_id, username, total, rank FROM game_players WHERE game_id = $1 ORDER BY rank NULLS LAST, total DESC',
-        [gameId],
-      );
-      const rounds = await many(
-        `SELECT round_number, user_id, role_name, role_index, role_amount, penalty, earned
-           FROM round_results WHERE game_id = $1 ORDER BY round_number, role_index`,
-        [gameId],
-      );
-      return { ...game, players, rounds };
-    },
-
-    async profile(userId) {
-      const totals = await one(
-        `SELECT count(DISTINCT gp.game_id)::int AS games,
-                count(DISTINCT gp.game_id) FILTER (WHERE g.ended_at IS NOT NULL)::int AS finished,
-                count(DISTINCT gp.game_id) FILTER (WHERE gp.rank = 1 AND g.ended_at IS NOT NULL)::int AS wins,
-                coalesce(max(gp.total) FILTER (WHERE g.ended_at IS NOT NULL), 0)::int AS best_game
-           FROM game_players gp JOIN games g ON g.id = gp.game_id
-          WHERE gp.user_id = $1 AND g.rounds_played > 0`,
-        [userId],
-      );
-      const rounds = await one(
-        `SELECT count(*)::int AS rounds, coalesce(sum(earned), 0)::int AS earned,
-                coalesce(max(earned), 0)::int AS best_round,
-                coalesce(sum(correct), 0)::int AS correct, coalesce(sum(wrong), 0)::int AS wrong,
-                coalesce(sum(penalty), 0)::int AS penalties
-           FROM round_results WHERE user_id = $1`,
-        [userId],
-      );
-      const roles = await many(
-        `SELECT role_name, min(role_index)::int AS role_index, count(*)::int AS times
-           FROM round_results WHERE user_id = $1 GROUP BY role_name ORDER BY min(role_index), role_name`,
-        [userId],
-      );
-      const winRate = totals.finished ? Math.round((totals.wins / totals.finished) * 100) : 0;
-      return { ...totals, win_rate: winRate, ...rounds, roles };
-    },
   };
 }

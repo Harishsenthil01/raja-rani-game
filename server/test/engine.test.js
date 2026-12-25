@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { defaultConfig, sanitizeConfig, buildDeck } from '../src/game/config.js';
-import { dealRound, applyGuess, applyTimeout, candidates, forcedCandidate, roundResults, viewRound, GameError } from '../src/game/engine.js';
+import { dealRound, applyGuess, applyTimeout, candidates, isSecret, removePlayer, roundResults, targetOf, viewRound, GameError } from '../src/game/engine.js';
 
 const players = [1, 2, 3, 4, 5];
 
@@ -21,11 +21,12 @@ const holder = (round, idx) => round.seats.find((u) => round.hands[u] === idx);
 const notHolder = (round, idx) => candidates(round).find((u) => round.hands[u] !== idx);
 
 function checkInvariant(round) {
-  // Every card dealt exactly once; revealed players hold exactly deck[0..step].
+  // Every card dealt exactly once; whoever is revealed holds that card, and nothing beyond the seeker's is shown.
   assert.deepEqual(Object.values(round.hands).sort(), [0, 1, 2, 3, 4]);
   if (round.phase !== 'done') {
     const rev = Object.entries(round.revealed).map(([u, i]) => { assert.equal(round.hands[u], i); return i; }).sort();
-    assert.deepEqual(rev, [...Array(round.step + 1).keys()]);
+    assert.ok(rev.every((i) => i <= round.step), 'a card nobody has found yet is shown');
+    assert.ok(rev.includes(round.step) || isSecret(round));
     assert.equal(round.hands[round.seekerId], round.step);
   }
 }
@@ -77,9 +78,10 @@ test('penalty rule charges the seeker and clears the accused', () => {
   applyGuess(round, { seekerId: raja, accusedId: wrong, config });
   assert.equal(round.penalties[raja], 150);
   assert.ok(!candidates(round).includes(wrong));
-  // Burn the remaining wrong options; the last one left is forced.
-  while (!forcedCandidate(round)) applyGuess(round, { seekerId: raja, accusedId: notHolder(round, 1), config });
-  assert.equal(round.hands[forcedCandidate(round)], 1);
+  // Burn the remaining wrong options. The last one left still has to be picked: nobody does that for the Raja.
+  while (candidates(round).length > 1) applyGuess(round, { seekerId: raja, accusedId: candidates(round).find((id) => round.hands[id] !== 1), config });
+  assert.equal(round.hands[candidates(round)[0]], 1);
+  assert.equal(round.step, 0);
   const before = round.penalties[raja];
   while (round.phase === 'seeking') {
     applyGuess(round, { seekerId: round.seekerId, accusedId: holder(round, round.step + 1), config });
@@ -141,23 +143,115 @@ test('a second tap for the same turn is refused, in every rule', () => {
   }
 });
 
-test('timeout: seeker scores 0, the hunted card is revealed and takes the turn', () => {
+test('out of time: ₹0, nobody is picked or revealed, and the next in line gets the turn in secret', () => {
   const { round, config } = setup('swap');
-  const raja = round.seekerId;
-  const rani = holder(round, 1);
-  const evs = applyTimeout(round);
-  assert.equal(evs[0].kind, 'timeout');
-  assert.equal(evs[0].accusedId, rani);
-  assert.equal(round.revealed[rani], 1);
-  assert.equal(round.seekerId, rani);
+  const [raja, rani, mandri, police, thief] = [0, 1, 2, 3, 4].map((i) => holder(round, i));
+  applyGuess(round, { seekerId: raja, accusedId: rani, config });
+
+  // The Rani lets the clock run out instead of finding the Mandri.
+  const [ev] = applyTimeout(round);
+  assert.equal(ev.kind, 'late');
+  assert.equal(ev.seekerId, rani);
+  assert.ok(!('accusedId' in ev), 'nobody was accused');
+  assert.ok(!JSON.stringify([ev, round.revealed]).includes(`"${mandri}"`), 'the Mandri isn’t named anywhere');
+  assert.deepEqual(round.revealed, { [raja]: 0, [rani]: 1 });
+  assert.equal(round.seekerId, mandri);
+  assert.ok(isSecret(round));
+
+  // The others learn that the Mandri has the turn, not who it is. The Mandri does.
+  for (const id of [raja, rani, police, thief, 'watching']) {
+    const view = viewRound(round, id);
+    assert.equal(view.seekerId, null);
+    assert.equal(view.secret, true);
+    assert.deepEqual(view.candidates, []);
+    assert.deepEqual([view.step, view.targetRole], [2, 3]);
+    assert.ok(!Object.keys(view.revealed).includes(String(mandri)));
+    assert.equal(view.forfeits[rani], true);
+  }
+  const own = viewRound(round, mandri);
+  assert.equal(own.seekerId, mandri);
+  assert.deepEqual(new Set(own.candidates), new Set([police, thief]));
+
+  // The Mandri runs out of time as well: nobody but them is told whose zero that was.
+  applyTimeout(round);
+  assert.equal(viewRound(round, rani).log.at(-1).seekerId, null);
+  assert.equal(viewRound(round, mandri).log.at(-1).seekerId, mandri);
+  assert.deepEqual(Object.keys(viewRound(round, rani).forfeits), [String(rani)]);
+  assert.deepEqual(Object.keys(viewRound(round, mandri).forfeits).sort(), [rani, mandri].map(String).sort());
+  assert.equal(round.seekerId, police);
+  assert.deepEqual(new Set(viewRound(round, police).candidates), new Set([mandri, thief]), 'the Mandri could still be anybody');
+
+  // The Police gives themselves away with their own move, and catches the Thief.
+  applyGuess(round, { seekerId: police, accusedId: thief, config });
+  assert.equal(round.phase, 'done');
+  const earned = Object.fromEntries(roundResults(round).map((r) => [r.userId, r.earned]));
+  assert.deepEqual(earned, { [raja]: 1000, [rani]: 0, [mandri]: 0, [police]: 100, [thief]: 0 });
+  assert.equal(viewRound(round, rani).log.find((e) => e.secret).seekerId, mandri, 'after the round nothing is secret any more');
+});
+
+test('out of time as the Raja, the Rani, the Mandri and the Police: always ₹0 and never a benefit', () => {
+  for (const rule of ['swap', 'reshuffle', 'penalty']) {
+    for (let late = 0; late < 4; late++) {
+      const { round, config } = setup(rule);
+      while (round.step < late) applyGuess(round, { seekerId: round.seekerId, accusedId: holder(round, round.step + 1), config });
+      const who = round.seekerId;
+      const before = { ...round.revealed };
+      applyTimeout(round);
+      assert.deepEqual(round.revealed, before, `${rule}: a timeout of role ${late} reveals nobody`);
+      assert.equal(round.phase, late === 3 ? 'done' : 'seeking');
+      while (round.phase === 'seeking') applyGuess(round, { seekerId: round.seekerId, accusedId: holder(round, targetOf(round)), config });
+      assert.equal(roundResults(round).find((r) => r.userId === who).earned, 0);
+      assert.equal(roundResults(round).filter((r) => r.earned > 0).length, late === 0 ? 3 : 3);
+    }
+  }
+});
+
+test('a wrong guess after a timeout: the swap works with the card that was passed over', () => {
+  const { round, config } = setup('swap', { maxMissesPerTurn: 0 });
+  const [raja, rani, mandri] = [0, 1, 2].map((i) => holder(round, i));
+  applyTimeout(round); // the Raja: now the Rani has the turn in secret
+  applyGuess(round, { seekerId: rani, accusedId: holder(round, 3), config }); // wrong: the Police becomes the Rani
+  assert.equal(round.hands[rani], 3);
+  assert.ok(!(rani in round.revealed));
   assert.equal(round.step, 1);
-  checkInvariant(round);
-  assert.equal(viewRound(round, rani).forfeits[raja], true);
-  while (round.phase === 'seeking') applyGuess(round, { seekerId: round.seekerId, accusedId: holder(round, round.step + 1), config });
-  const results = roundResults(round);
-  assert.equal(results.find((x) => x.userId === raja).earned, 0, 'the Raja who timed out gets nothing');
-  assert.equal(results.find((x) => x.userId === rani).earned, 500, 'everyone else is paid as usual');
-  assert.equal(results.find((x) => x.userId === raja).missedOut, false);
+  applyGuess(round, { seekerId: round.seekerId, accusedId: mandri, config });
+  assert.equal(round.seekerId, mandri);
+  assert.equal(roundResults(round).find((r) => r.userId === raja).earned, 0);
+});
+
+test('a player who is out takes their card along, and the round goes on for the others', () => {
+  // Each of the five in turn, before the first move and in the middle of the round.
+  for (const steps of [0, 1, 2, 3]) {
+    for (let role = 0; role < 5; role++) {
+      const { round, config } = setup('swap');
+      while (round.step < steps) applyGuess(round, { seekerId: round.seekerId, accusedId: holder(round, round.step + 1), config });
+      const gone = holder(round, role);
+      const { seekerId, turn } = round;
+      const wanted = targetOf(round);
+      const changed = removePlayer(round, gone, 'away');
+      assert.equal(changed, seekerId === gone || wanted === role, `role ${role} at step ${steps}`);
+      assert.equal(round.turn, turn + (changed ? 1 : 0), 'a tap for the old turn doesn’t count for the new one');
+      assert.ok(!round.seats.includes(gone) && !(gone in round.hands) && !(gone in round.revealed));
+      if (seekerId === gone && round.phase === 'seeking') assert.ok(isSecret(round), 'the next one isn’t given away');
+      let guard = 0;
+      while (round.phase === 'seeking') {
+        assert.notEqual(targetOf(round), role);
+        assert.ok(!candidates(round).includes(gone));
+        applyGuess(round, { seekerId: round.seekerId, accusedId: holder(round, targetOf(round)), config });
+        assert.ok(++guard < 9);
+      }
+      assert.equal(roundResults(round).length, 4);
+      assert.equal(removePlayer(round, gone), false, 'only once');
+    }
+  }
+});
+
+test('the first card leaves while the cards are being looked at: the next role announces itself', () => {
+  const { round } = setup('swap');
+  round.phase = 'reveal';
+  const rani = holder(round, 1);
+  removePlayer(round, round.seekerId);
+  assert.deepEqual([round.phase, round.seekerId, round.revealed], ['reveal', rani, { [rani]: 1 }]);
 });
 
 test('random games always terminate with a valid result (all rules)', () => {
@@ -170,7 +264,8 @@ test('random games always terminate with a valid result (all rules)', () => {
       let guard = 0;
       while (round.phase === 'seeking') {
         const c = candidates(round);
-        applyGuess(round, { seekerId: round.seekerId, accusedId: c[Math.floor(rng() * c.length)], config, rng });
+        if (rng() < 0.12) applyTimeout(round); // sometimes nobody picks anybody
+        else applyGuess(round, { seekerId: round.seekerId, accusedId: c[Math.floor(rng() * c.length)], config, rng });
         checkInvariant(round);
         assert.ok(++guard < 500, `${rule} game ${g} did not end`);
       }

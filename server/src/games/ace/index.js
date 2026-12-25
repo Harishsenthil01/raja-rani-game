@@ -1,10 +1,10 @@
 // Ace in Cards, as Retro Game sees it: what it's called, its web requests and its live events.
 // See games/index.js for what a game module provides.
 
-import { createMatchStore } from '../../platform/matches.js';
+import { createGameStore } from '../../platform/gameStore.js';
 import { PlayError } from '../../platform/errors.js';
 import { LIMITS, RULES, defaultConfig } from './config.js';
-import { penaltyCards } from './penalty.js';
+import { numbers } from './record.js';
 import { AceRooms } from './rooms.js';
 
 export const ace = {
@@ -12,31 +12,16 @@ export const ace = {
   name: 'Ace in Cards',
 
   async create({ store, emitToUser, timing, onAccountGone }) {
-    const matches = createMatchStore(store.sql, 'ace');
-    const rooms = new AceRooms({ store, matches, emitToUser, timing });
+    const saved = createGameStore(store.sql, 'ace');
+    await saved.takeOver(saved.oldMatches(numbers));
+    const rooms = new AceRooms({ store, saved, emitToUser, timing });
     rooms.onAccountGone = onAccountGone;
 
     /** Everything a player has done in finished matches. */
     const statsOf = async (userId) => {
-      const { played, wins, winRate } = await matches.totals(userId);
-      const all = await matches.playerStats(userId);
-      const sum = (key) => all.reduce((n, s) => n + (Number(s[key]) || 0), 0);
-      const collected = {}; // how often they have been given each penalty card
-      for (const card of all.flatMap((s) => penaltyCards(s.penalties ?? []))) collected[card] = (collected[card] ?? 0) + 1;
-      return {
-        played,
-        wins,
-        winRate,
-        rounds: sum('rounds'),
-        roundsWon: sum('won'),
-        roundsLost: sum('lost'),
-        clean: all.filter((s) => !s.penalties?.length).length,
-        cuts: sum('cuts'),
-        piles: sum('piles'),
-        taken: sum('taken'),
-        most: Math.max(0, ...all.map((s) => Number(s.most) || 0)),
-        collected,
-      };
+      const { played, wins, winRate, stats } = await saved.totals(userId);
+      const n = (key) => stats[key] ?? 0;
+      return { played, wins, winRate, rounds: n('rounds'), roundsWon: n('won'), roundsLost: n('lost'), clean: n('clean'), cuts: n('cuts'), piles: n('piles'), taken: n('taken'), most: n('max:most') };
     };
 
     return {
@@ -50,13 +35,9 @@ export const ace = {
           if (!info) throw new PlayError('No room with that code. Check it and try again.', 404);
           res.json(info);
         }));
-        api.get('/history', wrap(async (req, res) => res.json({ matches: await matches.list(req.user.id) })));
-        api.get('/history/:id', wrap(async (req, res) => {
-          const match = await matches.get(Number(req.params.id) || 0, req.user.id);
-          if (!match) throw new PlayError('Match not found.', 404);
-          res.json({ match });
-        }));
-        api.get('/stats', wrap(async (req, res) => res.json({ stats: await statsOf(req.user.id) })));
+        // Only app 2.0.0 asks for these two; matches aren't kept any more.
+        api.get('/history', (req, res) => res.json({ matches: [] }));
+        api.get('/stats', wrap(async (req, res) => res.json({ stats: { ...(await statsOf(req.user.id)), collected: {} } })));
       },
 
       events: (user) => ({

@@ -342,16 +342,16 @@ export function timeUp(match, { cause = 'timeout', rng = randomInt } = {}) {
 }
 
 /** A player leaves for good: their cards go to the pot, so the rest can still collect them all. */
-export function removePlayer(match, userId) {
+export function removePlayer(match, userId, why = 'left') {
   if (match.phase === 'done' || !match.seats.includes(userId) || isOut(match, userId)) return;
   // They have just collected the last card: the win stands even if they leave before the final screen.
   if (match.phase === 'reveal' && holders(match).length === 1 && match.decks[userId].length) return;
   const cards = match.decks[userId].length;
   match.pot.push(...match.decks[userId].splice(0));
-  match.out.push({ userId, round: match.round, reason: 'left' });
+  match.out.push({ userId, round: match.round, reason: 'left', ...(why !== 'left' && { why }) });
   match.contenders = match.contenders.filter((id) => id !== userId);
   if (match.tie) match.tie.ids = match.tie.ids.filter((id) => id !== userId);
-  note(match, 'left', { userId, cards });
+  note(match, 'left', { userId, cards, why });
 
   if (match.phase === 'reveal') return; // the result on screen stands; advance() sorts out the rest
   if (endIfWon(match)) return;

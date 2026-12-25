@@ -14,7 +14,7 @@ export const LIMITS = {
 
 /** How long each step is shown, in ms. */
 export const PACE = {
-  dealMs: 5400, // the round's penalty card is put up, the cards go round, and yours turn over
+  dealMs: 5400, // the cards go round, yours turn over, and there is a moment to look at them
   outMs: 1900, // everybody followed suit: the cards are shown and go out of the round
   cutMs: 2900, // somebody cut: the pile goes to whoever played the highest card
   resultMs: 21000, // the penalty card flies to the loser, and the result of the round stays up. The host can go on sooner.

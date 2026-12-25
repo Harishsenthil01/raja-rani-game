@@ -91,15 +91,8 @@ for (const n of [2, 3, 4, 5]) {
     assert.equal(new Set(Object.values(sheets).map(String)).size, Object.keys(sheets).length);
     for (const id of result.winnerIds) assert.ok(open[id].lines.length >= 5);
 
-    // It is in the history, and the players' numbers count it.
+    // It is over, so the phone doesn't keep it.
     await local.settled();
-    const [past] = await repo.listMatches('bingo');
-    assert.equal(past.result.calls, called.length);
-    assert.equal(past.player_count, n);
-    const saved = await repo.getMatch(past.id);
-    assert.deepEqual(saved.rounds.map((r) => r.called), called);
-    assert.deepEqual(saved.result.order, players.map((p) => p.id));
-    for (const p of saved.players) assert.deepEqual([...p.stats.grid].sort((a, b) => a - b), ALL);
     assert.equal(await repo.activeMatch('bingo'), null);
     local.closeTable();
   });
@@ -166,13 +159,11 @@ test('the clock only runs while someone has the phone, and then calls a number f
 
 test('stopping early: most lines wins, or nothing is kept before the first number', opts, async () => {
   const players = await people('Hari', 'Ravi');
-  const before = (await repo.listMatches('bingo')).length;
   await local.startMatch({ players, rules });
   await local.openTable();
   assert.equal(local.endNow(), false);
   await local.settled();
   assert.equal(await repo.activeMatch('bingo'), null);
-  assert.equal((await repo.listMatches('bingo')).length, before);
 
   await local.startMatch({ players, rules });
   await local.openTable();
@@ -185,11 +176,57 @@ test('stopping early: most lines wins, or nothing is kept before the first numbe
   assert.equal(view.status, 'finished');
   assert.deepEqual(view.match.result.winnerIds, [], 'one number is no line, so nobody wins');
   await local.settled();
-  assert.equal((await repo.listMatches('bingo')).length, before + 1);
+  assert.equal(await repo.activeMatch('bingo'), null);
 
   await local.rematch();
   view = local.currentTable();
   assert.equal(view.match.phase, 'start');
   assert.deepEqual(view.match.called, []);
   local.closeTable();
+});
+
+test('everybody fills in their own sheet: the phone goes round, and the match starts after the last one', opts, async () => {
+  const players = await people('Hari', 'Ravi', 'Priya');
+  const own = Array.from({ length: 36 }, (_, i) => 36 - i);
+  await local.startMatch({ players, rules: { ...rules, mode: 'six', fill: 'each' } });
+  assert.ok(await local.openTable());
+  const sheets = {};
+  for (const [i, p] of players.entries()) {
+    view = local.currentTable();
+    assert.deepEqual([view.status, view.me, view.waiting?.kind], ['filling', p.id, 'fill']);
+    assert.equal(view.waiting.from, i ? players[i - 1].id : null);
+    assert.deepEqual(view.players.map((x) => x.ready), players.map((_, k) => k < i), 'the others see who is ready');
+    for (const g of Object.values(sheets)) assert.ok(!JSON.stringify(view).includes(String(g)), 'and nothing else');
+    const grid = i === 0 ? own : [...own.slice(i), ...own.slice(0, i)];
+    await assert.rejects(local.fillIn({ grid }), /Take the phone first/);
+    local.takePhone();
+    assert.equal(local.currentTable().waiting, null);
+    local.hold(); // the app went to the background
+    assert.ok(local.currentTable().waiting, 'the sheet is covered');
+    local.takePhone();
+    for (const bad of [null, own.slice(1), [...own.slice(0, 35), 36], Array(36).fill(null)]) await assert.rejects(local.fillIn({ grid: bad }), /not complete/);
+    sheets[p.id] = grid;
+    await local.fillIn({ grid });
+  }
+  view = local.currentTable();
+  assert.equal(view.status, 'playing');
+  assert.equal(view.match.mode.size, 6);
+  for (let turns = 0; turns < 3; turns++) {
+    await until((t) => t.waiting && t.match.called.length === turns, 'a turn');
+    local.takePhone();
+    view = local.currentTable();
+    assert.deepEqual(view.match.mine.grid, sheets[view.me], 'they play with the sheet they filled in');
+    local.callOut({ number: 10 + turns, turn: view.match.turn });
+  }
+  local.endNow();
+  await local.settled();
+  assert.equal(await repo.activeMatch('bingo'), null);
+
+  // Again: everybody fills in a new one. Leaving before the match keeps nothing.
+  await local.rematch();
+  view = local.currentTable();
+  assert.deepEqual([view.status, view.config.mode, view.players.some((p) => p.ready)], ['filling', 'six', false]);
+  local.closeTable();
+  assert.equal(await local.openTable(), false);
+  assert.equal(await repo.activeMatch('bingo'), null);
 });

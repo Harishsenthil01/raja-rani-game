@@ -13,15 +13,15 @@ export const COPIES = {
   'games/ace/penalty.js': 'games/ace/local/penalty.js',
   'games/ace/winner.js': 'games/ace/local/winner.js',
   'games/ace/config.js': 'games/ace/local/config.js',
-  'games/ace/record.js': 'games/ace/local/record.js',
   'games/bingo/engine.js': 'games/bingo/local/engine.js',
   'games/bingo/grid.js': 'games/bingo/local/grid.js',
   'games/bingo/config.js': 'games/bingo/local/config.js',
-  'games/bingo/record.js': 'games/bingo/local/record.js',
   'games/wwe/engine.js': 'games/wwe/local/engine.js',
   'games/wwe/config.js': 'games/wwe/local/config.js',
-  'games/wwe/record.js': 'games/wwe/local/record.js',
   'games/wwe/superstars.js': 'games/wwe/local/superstars.js',
+  'games/cricket/formats.js': 'games/cricket/local/formats.js',
+  'games/cricket/players.js': 'games/cricket/local/players.js',
+  'platform/privacy.js': 'platform/language/dictionary/privacy.js',
 };
 const path = (p) => fileURLToPath(new URL(p, import.meta.url));
 export const source = (from) => path(`../src/${from}`);

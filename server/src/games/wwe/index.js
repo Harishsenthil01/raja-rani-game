@@ -2,12 +2,13 @@
 // See games/index.js for what a game module provides.
 
 import express from 'express';
-import { createMatchStore } from '../../platform/matches.js';
-import { PlayError } from '../../platform/errors.js';
+import { createGameStore } from '../../platform/gameStore.js';
 import { LIMITS, RULES, defaultConfig } from './config.js';
 import { CARD_LIMITS, LOOKS } from './cards.js';
 import { createCardStore } from './store.js';
 import { WweRooms } from './rooms.js';
+import { numbers } from './record.js';
+import { photoRoute, tableEvents, tableRoutes, tableSummary } from './table.js';
 
 export const wwe = {
   id: 'wwe',
@@ -16,8 +17,9 @@ export const wwe = {
   async create({ store, emitToUser, timing, onAccountGone }) {
     const admins = (process.env.ADMIN_USERS ?? '').split(',').map((n) => n.trim()).filter(Boolean);
     const cards = await createCardStore(store, { admins });
-    const matches = createMatchStore(store.sql, 'wwe');
-    const rooms = new WweRooms({ store, matches, cards, emitToUser, timing });
+    const saved = createGameStore(store.sql, 'wwe');
+    await saved.takeOver(saved.oldMatches(numbers));
+    const rooms = new WweRooms({ store, saved, cards, emitToUser, timing });
     rooms.onAccountGone = onAccountGone;
 
     return {
@@ -25,15 +27,7 @@ export const wwe = {
       cards,
       meta: { minPlayers: LIMITS.minPlayers, maxPlayers: LIMITS.maxPlayers, defaultConfig: defaultConfig(), rules: RULES, limits: LIMITS, cardLimits: CARD_LIMITS, looks: LOOKS },
 
-      /** Photos open without signing in, because an image tag can't send a token. Their ids can't be guessed. */
-      publicRoutes(api, wrap) {
-        api.get('/photos/:id', wrap(async (req, res) => {
-          const photo = await cards.photo(req.params.id);
-          if (!photo) throw new PlayError('Photo not found.', 404);
-          res.set({ 'Content-Type': photo.mime, 'Cache-Control': 'public, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'" });
-          res.send(photo.bytes);
-        }));
-      },
+      publicRoutes: (api, wrap) => photoRoute(api, wrap, cards.photo),
 
       routes(api, wrap) {
         api.get('/sets', wrap(async (req, res) => res.json({ sets: await cards.listSets(req.user.id), admin: cards.isAdmin(req.user.id) })));
@@ -48,54 +42,14 @@ export const wwe = {
         api.put('/cards/:id/photo', express.raw({ type: 'image/*', limit: CARD_LIMITS.photoBytes }), wrap(async (req, res) => res.json({ card: await cards.setPhoto(req.params.id, req.user.id, req.body) })));
         api.delete('/cards/:id/photo', wrap(async (req, res) => res.json({ card: await cards.removePhoto(req.params.id, req.user.id) })));
 
-        api.get('/rooms/:code', wrap(async (req, res) => {
-          const info = rooms.lookup(req.params.code, req.user.id);
-          if (!info) throw new PlayError('No room with that code. Check it and try again.', 404);
-          res.json(info);
-        }));
-        api.get('/history', wrap(async (req, res) => res.json({ matches: await matches.list(req.user.id) })));
-        api.get('/history/:id', wrap(async (req, res) => {
-          const match = await matches.get(Number(req.params.id) || 0, req.user.id);
-          if (!match) throw new PlayError('Match not found.', 404);
-          res.json({ match });
-        }));
+        tableRoutes(api, wrap, { rooms });
       },
 
-      events: (user) => ({
-        'wwe:create': async ({ config }) => ({ code: await rooms.createRoom(user, config) }),
-        'wwe:join': async ({ code }) => ({ code: await rooms.join(user, code) }),
-        'wwe:leave': () => rooms.leave(user),
-        'wwe:config': ({ config }) => rooms.updateSettings(user, config),
-        'wwe:ready': ({ ready }) => rooms.setReady(user, ready),
-        'wwe:kick': ({ userId }) => rooms.kick(user, userId),
-        'wwe:start': () => rooms.start(user),
-        'wwe:pick': ({ stat, turn }) => rooms.pick(user, { stat, turn }),
-        'wwe:end': () => rooms.end(user),
-        'wwe:again': () => rooms.again(user),
-        'wwe:sync': () => rooms.sync(user.id),
-      }),
+      events: (user) => tableEvents('wwe', rooms, user),
 
-      async summary(userId) {
-        const t = await matches.totals(userId);
-        const all = await matches.playerStats(userId);
-        const sum = (key) => all.reduce((n, s) => n + (Number(s[key]) || 0), 0);
-        const top = (key) => all.reduce((n, s) => Math.max(n, Number(s[key]) || 0), 0);
-        const favourites = {};
-        for (const s of all) if (s.favourite) favourites[s.favourite] = (favourites[s.favourite] ?? 0) + 1;
-        const calls = sum('calls');
-        return {
-          played: t.played,
-          wins: t.wins,
-          winRate: t.winRate,
-          details: [
-            { label: 'Rounds won', value: sum('won') },
-            { label: 'Calls won', value: calls ? `${Math.round((sum('callsWon') / calls) * 100)}%` : '–' },
-            { label: 'Most cards held', value: top('peak') },
-            { label: 'Biggest win', value: top('biggest') ? `${top('biggest')} cards` : '–' },
-            { label: 'Favourite stat', value: Object.entries(favourites).sort((a, b) => b[1] - a[1])[0]?.[0] ?? '–' },
-          ],
-        };
-      },
+      /** Somebody deletes their account: their own cards and pictures go too. */
+      forget: (userId) => cards.forget(userId),
+      summary: (userId) => tableSummary(saved, userId),
 
       async sweep() {
         await rooms.sweep();

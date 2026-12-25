@@ -3,8 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { LIMITS, MODES, cleanName, defaultConfig, sanitizeConfig } from '../src/games/bingo/config.js';
 import { advance, begin, callNumber, createMatch, endMatch, playing, remaining, removePlayer, stepMs, timeUp, viewMatch } from '../src/games/bingo/engine.js';
-import { fullLines, lineKind, linesOn, makeGrids } from '../src/games/bingo/grid.js';
-import { finalRecord, roundRecord, seenBy } from '../src/games/bingo/record.js';
+import { fullLines, gridFrom, isSheet, lineKind, linesOn, makeGrids, makeOther } from '../src/games/bingo/grid.js';
+import { tally } from '../src/games/bingo/record.js';
 
 const [STANDARD] = MODES;
 const IN_ORDER = Array.from({ length: 25 }, (_, i) => i + 1); // 1 to 5 in the first row, and so on
@@ -281,7 +281,7 @@ test('stopped by the host: most lines wins, equal lines share it, and with no li
   assert.equal(both.match.result.winnerId, null);
 });
 
-// ---------- privacy and history
+// ---------- privacy, and what is added up
 
 /** Every list of numbers in there as long as a sheet, or a row of one. */
 const sheetsIn = (value, found = []) => {
@@ -319,26 +319,19 @@ test('a player is only ever sent their own sheet, and the winner’s when it is 
   }
 });
 
-test('the history keeps every sheet, every call and every line, and shows only what a player may see', () => {
+test('what a match adds to everybody’s numbers', () => {
   const { match, ids } = setUp(3);
   while (match.phase !== 'done') call(match, remaining(match)[0]);
-  const rounds = match.log.map((e) => roundRecord(match, e));
-  assert.deepEqual(rounds.map((r) => r.called), match.called);
-  const record = finalRecord(match);
-  assert.deepEqual(record.result.order, ids);
-  assert.deepEqual(record.result.called, match.called);
-  for (const p of record.players) {
-    assert.deepEqual(p.stats.grid, match.grids[p.userId]);
-    assert.equal(p.stats.lines.length, p.score);
-    assert.equal(p.stats.lines.length, rounds.reduce((n, r) => n + (r.gained[p.userId] ?? 0), 0));
+  const { winnerIds, calls } = match.result;
+  const counted = tally(match);
+  assert.deepEqual(counted.map((p) => p.userId).sort(), [...ids].sort());
+  for (const p of counted) {
+    assert.equal(p.stats.lines, match.lines[p.userId].length);
+    assert.equal(p.score, p.stats.lines);
+    assert.equal(p.stats['min:wonIn'], winnerIds.includes(p.userId) ? calls : undefined);
+    assert.equal(p.rank === 1, winnerIds.includes(p.userId));
   }
-  const saved = { result: record.result, players: record.players.map((p) => ({ user_id: p.userId, stats: p.stats })), rounds };
-  const loser = ids.find((id) => !match.result.winnerIds.includes(id));
-  if (loser === undefined) return;
-  const seen = seenBy(saved, loser);
-  for (const p of seen.players) assert.equal('grid' in p.stats, p.user_id === loser || match.result.winnerIds.includes(p.user_id));
-  assert.ok(seenBy(saved, null).players.every((p) => ('grid' in p.stats) === match.result.winnerIds.includes(p.user_id)));
-  assert.ok(saved.players.every((p) => 'grid' in p.stats), 'the saved match itself is not touched');
+  assert.equal(counted.reduce((n, p) => n + p.stats.own, 0), calls, 'every number was called by somebody');
 });
 
 // ---------- all of it together
@@ -402,4 +395,35 @@ test('settings are cleaned: unknown rules and silly numbers are refused', () => 
   assert.equal(sanitizeConfig({ name: 'தமிழ் பிங்கோ 🎉' }).config.name, 'தமிழ் பிங்கோ 🎉');
   assert.equal(sanitizeConfig({ name: { evil: 1 } }).config.name, '');
   assert.equal([...cleanName('x'.repeat(90))].length, LIMITS.roomName);
+});
+
+test('your own sheet: the first box you tap gets the 1, the next one the 2, up to the last box', () => {
+  for (const mode of MODES) {
+    const boxes = mode.size ** 2;
+    const places = Array.from({ length: boxes }, (_, i) => boxes - 1 - i);
+    assert.deepEqual(gridFrom([], mode), Array(boxes).fill(null));
+    const some = gridFrom(places.slice(0, 3), mode);
+    assert.deepEqual([some.at(-1), some.at(-2), some.at(-3), some[0]], [1, 2, 3, null]);
+    assert.ok(!isSheet(some, mode) && !isSheet(gridFrom(places.slice(0, -1), mode), mode), 'an empty box');
+    const full = gridFrom(places, mode);
+    assert.ok(isSheet(full, mode));
+    assert.equal(full[0], mode.numbers);
+    for (const other of MODES) if (other !== mode) assert.ok(!isSheet(full, other), 'a sheet of another size');
+  }
+});
+
+test('a match takes the sheets the players filled in, and refuses one that isn’t full', () => {
+  const [mode] = MODES;
+  const full = gridFrom(Array.from({ length: 25 }, (_, i) => i), mode);
+  const sheets = { 1: full, 2: makeOther([full], mode) };
+  const m = createMatch({ playerIds: [1, 2], config: defaultConfig(), sheets });
+  assert.deepEqual(m.grids, sheets);
+  assert.notEqual(m.grids[1], full, 'a copy, so nothing outside can change it');
+  for (const bad of [{ 1: full }, { 1: full, 2: [...full.slice(0, 24), 1] }, { 1: full, 2: full.slice(1) }]) assert.throws(() => createMatch({ playerIds: [1, 2], config: defaultConfig(), sheets: bad }), /has to be full/);
+});
+
+test('a random sheet is never like one that is already there', () => {
+  const [mode] = MODES;
+  const same = makeOther([], mode, () => 0);
+  assert.notDeepEqual(makeOther([same], mode, () => 0), same);
 });

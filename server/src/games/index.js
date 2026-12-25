@@ -1,5 +1,5 @@
 // The games on Retro Game. To add one: put its rules, rooms and routes in a folder of its own and add
-// it to GAMES. Accounts, sign-in, live connections, saved rooms and history are shared, and no
+// it to GAMES. Accounts, sign-in, live connections, saved rooms and totals are shared, and no
 // existing game has to change.
 //
 // A game module is { id, name, create(ctx) }, where create() returns:
@@ -16,9 +16,10 @@
 
 import { ace } from './ace/index.js';
 import { bingo } from './bingo/index.js';
+import { cricket } from './cricket/index.js';
 import { wwe } from './wwe/index.js';
 
-export const GAMES = [wwe, bingo, ace];
+export const GAMES = [wwe, bingo, ace, cricket];
 
 export async function createGames(ctx, list = GAMES) {
   const games = [];
@@ -27,8 +28,8 @@ export async function createGames(ctx, list = GAMES) {
 }
 
 /** Raja Rani's own statistics in the shape every other game reports. */
-export async function rajaRaniSummary(store, userId) {
-  const s = await store.profile(userId);
+export async function rajaRaniSummary(totals, userId) {
+  const s = await totals.profile(userId);
   const guesses = s.correct + s.wrong;
   const rupees = (n) => `₹${Number(n).toLocaleString('en-IN')}`;
   return {

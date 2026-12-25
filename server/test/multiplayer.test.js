@@ -1,7 +1,7 @@
 // End-to-end: a real server, real sockets, five bot players.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { io as connect } from 'socket.io-client';
+import { closeSockets, connect } from './sockets.js';
 import { createApp } from '../src/app.js';
 import { defaultConfig } from '../src/game/config.js';
 
@@ -10,11 +10,11 @@ let app, base;
 
 before(async () => {
   // TEST_DATABASE_URL runs this suite against a real PostgreSQL server instead of the embedded one.
-  app = await createApp({ databaseUrl: process.env.TEST_DATABASE_URL, timing: { revealMs: 30, forcedMs: 30, awayTurnSeconds: 1 }, clientDir: '/nonexistent' });
+  app = await createApp({ databaseUrl: process.env.TEST_DATABASE_URL, timing: { revealMs: 30, backMs: 400 }, clientDir: '/nonexistent' });
   await new Promise((r) => app.server.listen(0, r));
   base = `http://127.0.0.1:${app.server.address().port}`;
 });
-after(() => app.close());
+after(() => { closeSockets(); return app.close(); });
 
 const api = async (path, { token, method = 'GET', body } = {}) => {
   const res = await fetch(base + '/api' + path, {
@@ -84,24 +84,27 @@ test('room creation, joining and host-only controls', async () => {
   extra.socket.close();
 });
 
-test('a full 3-round game: privacy, turns, scoring, history', async () => {
+test('a full 3-round game: privacy, turns, scoring, totals', async () => {
   const [host] = players;
   const leaks = [];
   // Bots: whoever is seeker picks a random candidate; everyone checks they never see hidden cards.
-  for (const p of players) {
-    p.socket.on('room:state', (s) => {
+  const bots = players.map((p) => {
+    const play = (s) => {
       const r = s.round;
       if (!r) return;
       if (r.phase !== 'done') {
         for (const [uid, idx] of Object.entries(r.revealed)) if (idx > r.step) leaks.push({ viewer: p.name, uid, idx });
+        if (r.secret && r.seekerId !== null && r.seekerId !== p.id) leaks.push({ viewer: p.name, secret: r.seekerId });
         if (r.seekerId !== p.id && r.candidates.length) leaks.push({ viewer: p.name, candidates: true });
       }
-      if (r.phase === 'seeking' && r.seekerId === p.id && r.candidates.length > 1) {
+      if (r.phase === 'seeking' && r.seekerId === p.id && r.candidates.length) {
         const pick = r.candidates[Math.floor(Math.random() * r.candidates.length)];
         setTimeout(() => p.socket.emit('game:guess', { accusedId: pick }, () => {}), 5);
       }
-    });
-  }
+    };
+    p.socket.on('room:state', play);
+    return () => p.socket.off('room:state', play);
+  });
 
   assert.ok((await host.emit('game:start')).ok);
   for (let round = 1; round <= 3; round++) {
@@ -114,6 +117,7 @@ test('a full 3-round game: privacy, turns, scoring, history', async () => {
     }
   }
   await until(() => players.every((p) => p.state.status === 'finished'));
+  for (const stop of bots) stop(); // or they would play the next test's game to its end
   assert.deepEqual(leaks, []);
 
   const game = host.state.game;
@@ -128,11 +132,6 @@ test('a full 3-round game: privacy, turns, scoring, history', async () => {
   }
   assert.equal(game.standings[0].rank, 1);
 
-  const hist = await api('/history', { token: players[2].token });
-  assert.equal(hist.body.games.length, 1);
-  assert.equal(hist.body.games[0].rounds_played, 3);
-  const detail = await api(`/history/${hist.body.games[0].id}`, { token: players[2].token });
-  assert.equal(detail.body.game.rounds.length, 15);
   const prof = await api('/profile', { token: players[2].token });
   assert.equal(prof.body.stats.rounds, 3);
   assert.equal(prof.body.stats.games, 1);
@@ -167,12 +166,13 @@ test('late join is refused unless allowed; reconnect restores state', async () =
   late.socket.close();
 });
 
-test('an offline seeker is auto-played so the game never stalls', async () => {
+test('players who don’t come back are taken out, nobody plays for them, and with too few left the game ends', async () => {
   const [host] = players;
-  // Whoever is seeking, if they are offline the server picks for them within awayTurnSeconds (1s here).
   for (const p of players.slice(1, 4)) p.socket.close();
-  await until(() => host.state.status === 'finished', 15000);
-  assert.equal(host.state.game.history.length, 1);
+  await until(() => host.state.status !== 'playing', 15000);
+  assert.ok(['finished', 'lobby'].includes(host.state.status));
+  assert.deepEqual(host.state.news.kind, 'too_few');
+  assert.equal(host.state.news.need, 3);
   for (const p of players) p.socket.close();
 });
 
@@ -263,27 +263,25 @@ async function playRound({ people, room }) {
     const { seekerId, step, turn, phase } = room.round;
     const p = people.find((x) => x.id === seekerId);
     const target = room.round.seats.find((id) => room.round.hands[id] === step + 1);
-    if (phase === 'seeking' && p.state.round.turn === turn && p.state.round.candidates.length > 1) await p.emit('game:guess', { accusedId: target, turn });
+    if (phase === 'seeking' && p.state.round.turn === turn && p.state.round.candidates.length) await p.emit('game:guess', { accusedId: target, turn });
     await new Promise((r) => setTimeout(r, 2));
   }
 }
 
-test('someone leaves on the results screen: with too few left, "next round" shows the final result', async () => {
+test('someone leaves on the results screen: with too few left the game ends there, and says why', async () => {
   const t = await table(3, 'few', { rounds: 5 });
   const [host, second, third] = t.people;
   await playRound(t);
   await until(() => host.state.status === 'round_end');
   assert.ok((await third.emit('room:leave')).ok);
-  await until(() => host.state.players.length === 2);
-  assert.equal(host.state.status, 'round_end', 'the results stay up until the host goes on');
-  const next = await host.emit('game:next');
-  assert.ok(next.ok, next.error);
   await until(() => host.state.status === 'finished' && second.state.status === 'finished');
+  assert.equal(host.state.players.length, 2);
+  assert.deepEqual([host.state.news.kind, host.state.news.need], ['too_few', 3]);
   assert.match(host.state.game.endReason, /Not enough players/);
   assert.equal(host.state.game.standings.length, 3, 'whoever left keeps their money on the board');
-  const { body } = await api('/history', { token: third.token });
-  assert.equal(body.games.length, 1);
-  assert.equal(body.games[0].rounds_played, 1);
+  assert.equal(host.state.game.standings.find((s) => s.userId === third.id).username, third.name);
+  const { stats } = (await api('/profile', { token: third.token })).body;
+  assert.deepEqual([stats.games, stats.rounds], [1, 1], 'and it counts for them as well');
   for (const p of t.people) p.socket.close();
 });
 

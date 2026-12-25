@@ -6,13 +6,15 @@
 // A round is one deal of all 52 cards. The Ace of Spades goes first. Everyone plays one card of the suit
 // that was led, and the highest card leads next. The cards of such a turn round the table go out of the
 // round. Whoever has no card of that suit cuts with any other card: that stops the turn at once, and
-// whoever played the highest card of the suit takes all the cards on the table. (Only the very first turn
-// of a round can't be cut.) With no cards left you are safe, and the first one safe wins the round. The
+// whoever played the highest card of the suit takes all the cards on the table into their hand and leads
+// next, with a card they already had: what they have just taken rests for that one turn. (Only the very
+// first turn of a round can't be cut.) With no cards left you are safe, and the first one safe wins the round. The
 // last one still holding cards loses it and gets its penalty card.
 //
 //   hands      userId -> their cards. Only their owner is ever sent them: see viewMatch.
 //   table      what has been played in this turn round the table, in order: [{ userId, card }]
 //   waste      the cards that are out of the round
+//   pile       what the leader has just taken after a cut, until they have led: see playable() in deck.js
 //   safe       who has got rid of all their cards in this round, in that order
 //   penalties  userId -> the numbers of the rounds they lost. The card follows from the number (penalty.js).
 //   log        one entry for every finished round
@@ -23,7 +25,6 @@ import { PlayError, randomInt } from './host.js';
 import { afterRound, standings } from './winner.js';
 
 const OPENING = 'AS';
-const IDLE = 2; // that many turns in a row not played by yourself, and the game stops waiting for you
 const LONGEST = 300; // turns round the table: far more than any real round needs, so that every round ends
 
 const isOut = (match, id) => match.out.some((o) => o.userId === id);
@@ -32,7 +33,6 @@ export const playing = (match) => match.seats.filter((id) => !isOut(match, id));
 const holders = (match) => playing(match).filter((id) => match.hands[id].length);
 /** The suit everyone has to follow, or null before the first card. */
 export const leadSuit = (match) => (match.table.length ? suitOf(match.table[0].card) : null);
-export const isIdle = (match, id) => match.idle[id] >= IDLE;
 const each = (ids, value) => Object.fromEntries(ids.map((id) => [id, typeof value === 'function' ? value(id) : value]));
 
 /** The first of `pool` who sits after `from`, clockwise. */
@@ -63,6 +63,7 @@ export function createMatch({ playerIds, config, rng = randomInt }) {
     hands: each(seats, () => []),
     table: [],
     waste: [],
+    pile: [],
     safe: [],
     lap: 0, // turns round the table in this round
     leaderId: null,
@@ -71,7 +72,6 @@ export function createMatch({ playerIds, config, rng = randomInt }) {
     left: null, // who has just left while they still had cards; forgotten as soon as the others go on
     penalties: each(seats, () => []),
     won: each(seats, 0),
-    idle: each(seats, 0),
     tally: each(seats, () => ({ rounds: 0, lost: 0, cuts: 0, piles: 0, taken: 0, most: 0 })),
     log: [],
     opened: null,
@@ -86,10 +86,10 @@ export function createMatch({ playerIds, config, rng = randomInt }) {
 function openRound(match, rng) {
   const here = playing(match);
   match.round += 1;
-  match.dealer = (match.dealer + 1) % match.seats.length;
-  const from = here.indexOf(isOut(match, match.seats[match.dealer]) ? nextSeat(match, match.seats[match.dealer], here) : match.seats[match.dealer]);
+  match.dealer = match.seats.indexOf(nextSeat(match, match.seats[match.dealer], here));
+  const from = here.indexOf(match.seats[match.dealer]);
   match.hands = { ...each(match.seats, () => []), ...deal([...here.slice(from), ...here.slice(0, from)], rng) };
-  Object.assign(match, { phase: 'deal', table: [], waste: [], safe: [], lap: 0, leaderId: null, turnId: null, last: null, left: null, deadline: null });
+  Object.assign(match, { phase: 'deal', table: [], waste: [], pile: [], safe: [], lap: 0, leaderId: null, turnId: null, last: null, left: null, deadline: null });
   for (const id of here) {
     match.tally[id].rounds += 1;
     match.tally[id].most = Math.max(match.tally[id].most, match.hands[id].length);
@@ -109,8 +109,10 @@ export function begin(match) {
 
 // ---------- turns
 
-function openLap(match, leaderId) {
+/** `pile`: the cards the leader has just taken after a cut. */
+function openLap(match, leaderId, pile = []) {
   match.phase = 'play';
+  match.pile = pile;
   match.lap += 1;
   match.leaderId = leaderId;
   match.turnId = leaderId;
@@ -125,7 +127,11 @@ function openLap(match, leaderId) {
 function lay(match, userId, card) {
   match.hands[userId] = match.hands[userId].filter((x) => x !== card);
   match.table.push({ userId, card });
+  match.pile = [];
 }
+
+/** The cards a player may play now. (A match that was saved by an older version has no pile.) */
+const allowed = (match, userId) => playable(match.hands[userId], leadSuit(match), match.pile ?? []);
 
 /** Whose turn it is after a card, or what becomes of the cards on the table. */
 function goOn(match) {
@@ -156,7 +162,7 @@ function goOn(match) {
  * that it is this exact turn (not a second tap or a late one), that they have the card, and that they
  * follow the suit if they can.
  */
-export function playCard(match, { userId, card, turn, cause = 'player' }) {
+export function playCard(match, { userId, card, turn }) {
   if (match.phase !== 'play') throw new PlayError('Wait for the next turn.');
   if (!match.seats.includes(userId)) throw new PlayError('You are not playing in this match.');
   if (userId !== match.turnId) throw new PlayError('It is not your turn.');
@@ -164,18 +170,17 @@ export function playCard(match, { userId, card, turn, cause = 'player' }) {
   const hand = match.hands[userId];
   if (typeof card !== 'string' || !hand.includes(card)) throw new PlayError('You don’t have that card.');
   const lead = leadSuit(match);
-  if (!playable(hand, lead).includes(card)) throw new PlayError(`You still have a ${SUIT[lead]}. Play one of those.`);
-  match.idle[userId] = cause === 'player' ? 0 : match.idle[userId] + 1;
+  if (!allowed(match, userId).includes(card)) throw new PlayError(lead ? `You still have a ${SUIT[lead]}. Play one of those.` : 'You have just taken that card. Play another one first.');
   lay(match, userId, card);
   goOn(match);
 }
 const SUIT = { S: 'spade', H: 'heart', C: 'club', D: 'diamond' };
 
-/** The player ran out of time, or is offline: a random card that they may play is played for them. */
-export function timeUp(match, { cause = 'timeout', rng = randomInt } = {}) {
+/** The player ran out of time: a random card that they may play is played. Whoever isn't there at all is waited for (platform/absence.js). */
+export function timeUp(match, { rng = randomInt } = {}) {
   if (match.phase !== 'play') return;
-  const cards = playable(match.hands[match.turnId], leadSuit(match));
-  playCard(match, { userId: match.turnId, card: cards[rng(cards.length)], turn: match.turn, cause });
+  const cards = allowed(match, match.turnId);
+  playCard(match, { userId: match.turnId, card: cards[rng(cards.length)], turn: match.turn });
 }
 
 /** Go on from what was shown: the cards on the table are cleared away, or the next round is dealt. */
@@ -185,7 +190,8 @@ export function advance(match, { rng = randomInt } = {}) {
   const { kind, highId } = match.last;
   const cards = match.table.map((x) => x.card);
   const order = match.table.map((x) => x.userId);
-  if (kind === 'cut' && !isOut(match, highId)) {
+  const taken = kind === 'cut' && !isOut(match, highId);
+  if (taken) {
     match.hands[highId] = sortHand([...match.hands[highId], ...cards]);
     const t = match.tally[highId];
     t.piles += 1;
@@ -196,13 +202,13 @@ export function advance(match, { rng = randomInt } = {}) {
 
   // Whoever has nothing left is safe. If that goes for several, the one who played first was first.
   for (const id of order) if (!isOut(match, id) && !match.hands[id].length && !match.safe.includes(id)) match.safe.push(id);
-  settle(match, highId);
+  settle(match, highId, taken ? cards : []);
 }
 
-/** Between two turns round the table: the next one starts, or the round is over. `from` led or would lead. */
-function settle(match, from) {
+/** Between two turns round the table: the next one starts, or the round is over. `from` led or would lead; `pile`: what they have just taken. */
+function settle(match, from, pile) {
   const here = holders(match);
-  if (here.length > 1 && match.lap < LONGEST) return openLap(match, here.includes(from) ? from : nextSeat(match, from, here));
+  if (here.length > 1 && match.lap < LONGEST) return here.includes(from) ? openLap(match, from, pile) : openLap(match, nextSeat(match, from, here));
   // The last one with cards loses, unless the only other one has just left: then it was them.
   if (here.length === 1) return closeRound(match, match.left ?? here[0]);
   // Never in real play: the round would go on for ever, so the most cards lose it.
@@ -244,11 +250,11 @@ export function nextRound(match, { turn = match.turn, rng = randomInt } = {}) {
  * A player leaves for good. Their cards go out of the round and the others play on. If only one other
  * player still had cards, the one who left has lost the round.
  */
-export function removePlayer(match, userId) {
+export function removePlayer(match, userId, why = 'left') {
   if (match.phase === 'done' || !match.seats.includes(userId) || isOut(match, userId)) return;
   const had = match.hands[userId].length > 0;
   match.out.push({ userId, round: match.round, why: 'left' });
-  match.event = { id: (match.event?.id ?? 0) + 1, kind: 'left', userId };
+  match.event = { id: (match.event?.id ?? 0) + 1, kind: 'left', userId, why };
   match.waste.push(...match.hands[userId]);
   match.hands[userId] = [];
   if (match.phase === 'result') return; // the result on screen stands; nextRound() sorts out the rest
@@ -326,10 +332,11 @@ export function viewMatch(match, viewerId) {
     table: match.table,
     counts: each(match.seats, count),
     hand: match.seats.includes(viewerId) ? match.hands[viewerId] : null,
+    pile: match.phase === 'play' && match.turnId === viewerId ? match.pile ?? [] : [],
     waste: match.waste.length,
     safe: match.safe,
     last: match.last,
-    idle: match.seats.filter((id) => isIdle(match, id)),
+    idle: [], // apps up to 2.1.0 read this list
     penalties: match.penalties,
     won: match.won,
     log: match.log,
