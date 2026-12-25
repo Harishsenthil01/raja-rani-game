@@ -39,7 +39,7 @@ async function until(check, what) {
 }
 const people = (...names) => Promise.all(names.map((n) => repo.addPlayer(n)));
 const lead = () => (view.match.table.length ? suitOf(view.match.table[0].card) : null);
-const allowed = () => playable(view.match.hand, lead());
+const allowed = () => playable(view.match.hand, lead(), view.match.pile);
 const any = (list) => list[Math.floor(Math.random() * list.length)];
 /** Every card named in what the screen is given. */
 const cardsOn = (t) => new Set((JSON.stringify(t).match(/"(10|[2-9AKQJ])[SCDH]"/g) ?? []).map((c) => c.slice(1, -1)));
@@ -52,6 +52,7 @@ function one(pick = () => any(allowed())) {
   view = local.currentTable();
 }
 
+let stayed = 0; // how often somebody kept the phone, over all these matches: in a single one it may never happen
 for (const n of [2, 3, 4, 5]) {
   test(`${n} players on one phone, from the first card to the penalty card`, opts, async () => {
     const players = await people(...['Hari', 'Ravi', 'Priya', 'Meena', 'Kumar'].slice(0, n));
@@ -95,7 +96,8 @@ for (const n of [2, 3, 4, 5]) {
       view = local.currentTable();
       if (view.match.phase === 'sweep') assert.deepEqual(view.match.hand, hand.filter((c) => c !== card), 'they keep the phone while the cards are cleared away');
     }
-    if (n > 2) assert.ok(kept > 0);
+    stayed += kept;
+    if (n === 5) assert.ok(stayed > 0);
     assert.equal(view.match.phase, 'result');
     assert.equal(view.match.hand, null, 'the result is for everyone to see');
     const [entry] = view.match.log;
@@ -106,15 +108,8 @@ for (const n of [2, 3, 4, 5]) {
     assert.equal(view.status, 'finished');
     assert.ok(!view.match.result.winnerIds.includes(entry.loserId));
 
-    // It is in the history, and the players' numbers count it.
+    // It is over, so the phone doesn't keep it.
     await local.settled();
-    const [past] = await repo.listMatches('ace');
-    assert.equal(past.rounds, 1);
-    assert.equal(past.player_count, n);
-    const saved = await repo.getMatch(past.id);
-    assert.deepEqual(saved.rounds.map((r) => [r.number, r.penalty, r.loserId, r.winnerId]), [[1, 'AS', entry.loserId, entry.winnerId]]);
-    assert.deepEqual(saved.result.order, players.map((p) => p.id));
-    for (const p of saved.players) assert.deepEqual(p.stats.penalties, p.user_id === entry.loserId ? [1] : []);
     assert.equal(await repo.activeMatch('ace'), null);
     local.closeTable();
   });
@@ -184,13 +179,11 @@ test('the clock only runs while someone has the phone, and then plays a card for
 
 test('several rounds, a limit, and stopping early', opts, async () => {
   const players = await people('Hari', 'Ravi', 'Priya');
-  const before = (await repo.listMatches('ace')).length;
   await local.startMatch({ players, rules: { ...rules, rounds: 8, limit: 'cards', limitCards: 1, atLimit: 'out' } });
   await local.openTable();
   assert.equal(local.endNow(), false, 'nothing to keep before the first round is over');
   await local.settled();
   assert.equal(await repo.activeMatch('ace'), null);
-  assert.equal((await repo.listMatches('ace')).length, before);
 
   await local.startMatch({ players, rules: { ...rules, rounds: 8, limit: 'cards', limitCards: 1, atLimit: 'out' } });
   await local.openTable();
@@ -207,7 +200,7 @@ test('several rounds, a limit, and stopping early', opts, async () => {
   assert.equal(view.match.result.rounds, 1);
   assert.equal(view.match.result.standings.at(-1).userId, loserId);
   await local.settled();
-  assert.equal((await repo.listMatches('ace')).length, before + 1);
+  assert.equal(await repo.activeMatch('ace'), null);
 
   await local.rematch();
   view = local.currentTable();

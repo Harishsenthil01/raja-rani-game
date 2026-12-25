@@ -7,9 +7,14 @@ import { GameError } from './game/engine.js';
  * so other phones never receive that audio at all.
  */
 export class Voice {
-  /** `channel` goes in front of the event names, so every game has a voice line of its own. */
-  constructor({ rooms, emitToUser, channel = '' }) {
+  /**
+   * `channel` goes in front of the event names, so every game has a voice line of its own.
+   * `awayMs`: how long a phone may be without connection before its mic counts as off.
+   */
+  constructor({ rooms, emitToUser, channel = '', awayMs = 20_000 }) {
     this.rooms = rooms;
+    this.awayMs = awayMs;
+    this.gone = new Map(); // userId -> timer
     this.emitToUser = (userId, event, payload) => emitToUser(userId, channel + event, payload);
     this.live = new Map(); // userId -> { code, to: userId | null }
   }
@@ -30,6 +35,7 @@ export class Voice {
     const { id } = this.requireMate(userId, to);
     if (!data || typeof data !== 'object' || JSON.stringify(data).length > 20_000) throw new GameError('Bad voice data.');
     this.emitToUser(id, 'voice:signal', { from: userId, data });
+    return { there: this.rooms.isOnline(id) };
   }
 
   /** Mic on (to everyone, or privately to one player) or off. */
@@ -72,8 +78,25 @@ export class Voice {
     if (room) this.emitToUser(userId, 'voice:state', this.stateFor(room, userId));
   }
 
-  /** Mic off when someone leaves, is removed or goes offline; tell whoever was in their room. */
+  /**
+   * A phone has lost its connection. Voices go from phone to phone, so they often carry on, and most breaks last a
+   * second or two: the mic stays on, and so does a private talk to that player. Only a long absence switches it off.
+   */
+  away(userId) {
+    clearTimeout(this.gone.get(userId));
+    const timer = setTimeout(() => this.drop(userId), this.awayMs);
+    timer.unref?.();
+    this.gone.set(userId, timer);
+  }
+
+  back(userId) {
+    clearTimeout(this.gone.get(userId));
+    this.gone.delete(userId);
+  }
+
+  /** Mic off when someone leaves, is removed or stays away; tell whoever was in their room. */
   drop(userId) {
+    this.back(userId);
     const v = this.live.get(userId);
     const was = v ? this.rooms.rooms.get(v.code) : null;
     this.live.delete(userId);

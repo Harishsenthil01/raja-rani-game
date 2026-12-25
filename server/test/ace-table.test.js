@@ -27,7 +27,7 @@ test('nothing overlaps or leaves the screen, with 2 to 8 players', opts, () => {
   each((W, H, others, where) => {
     const t = layout.tableLayout(W, H, { others });
     assert.equal(t.seats.length, others, 'everyone has a seat');
-    const places = Object.entries({ me: t.me, hand: t.hand, say: t.say, trick: t.trick, stake: t.stake, waste: t.waste, ...Object.fromEntries(t.seats.map((r, i) => [`seat ${i + 1}`, r])) });
+    const places = Object.entries({ me: t.me, hand: t.hand, say: t.say, trick: t.trick, waste: t.waste, ...Object.fromEntries(t.seats.map((r, i) => [`seat ${i + 1}`, r])) });
     for (const [name, r] of places) assert.ok(inside(r, { x: 0, y: 0, w: W, h: H }) && r.w > 0 && r.h > 0, `${where}: ${name} is outside the screen ${show(r)}`);
     places.forEach(([a, ra], i) => places.slice(i + 1).forEach(([b, rb]) => assert.ok(apart(ra, rb), `${where}: ${a} and ${b} overlap ${show([ra, rb])}`)));
     // The buttons and the title lie in the two upper corners.

@@ -36,8 +36,7 @@ test('whole games with 3, 4 and 5 players, and every rule for a wrong guess', op
       const s = game.getLocalGame();
       if (s.stage === 'deal') for (const p of s.players) game.markSeen(p.userId);
       else if (s.stage === 'roundEnd') game.nextRound();
-      else if (game.forcedNext()) game.guess(game.forcedNext(), 'forced');
-      else { const open = s.round.seats.filter((id) => id !== s.round.seekerId && !(id in s.round.revealed) && !s.round.cleared.includes(id)); game.guess(open[i % open.length], 'player', s.round.turn); }
+      else { const open = s.round.seats.filter((id) => id !== s.round.seekerId && !(id in s.round.revealed) && !s.round.cleared.includes(id)); game.guess(open[i % open.length], s.round.turn); }
     }
     const s = game.getLocalGame();
     assert.equal(s.stage, 'final', wrongGuessRule);
@@ -46,14 +45,14 @@ test('whole games with 3, 4 and 5 players, and every rule for a wrong guess', op
     game.closeGame();
   }
   await new Promise((r) => setTimeout(r, 50));
-  assert.equal((await repo.listGames()).length, 3, 'all three are in the history');
+  assert.equal(await repo.activeGame(), null, 'nothing waits to be carried on');
 });
 
 test('two fingers at once are one guess', opts, async () => {
   const s = await begin(['Hari', 'Ravi', 'Priya', 'Divya'], { turnSeconds: 0, wrongGuessRule: 'reshuffle', maxMissesPerTurn: 0 });
   const wrong = [holder(s, 2), holder(s, 3)];
-  game.guess(wrong[0], 'player', s.round.turn);
-  assert.throws(() => game.guess(wrong[1], 'player', s.round.turn), /already over/);
+  game.guess(wrong[0], s.round.turn);
+  assert.throws(() => game.guess(wrong[1], s.round.turn), /already over/);
   assert.equal(game.getLocalGame().round.misses, 1);
   await game.quitGame();
 });
@@ -74,5 +73,24 @@ test('a phone call stops the clock: nobody loses their turn over it', opts, asyn
   const again = await game.resumeGame();
   assert.ok(again.round.turnDeadline - Date.now() > 29_000);
   assert.equal('turnLeft' in again.round, false);
+  await game.quitGame();
+});
+
+test('out of time on one phone: ₹0, and the next player says themselves that it is their turn', opts, async () => {
+  let s = await begin(['Hari', 'Ravi', 'Priya', 'Divya'], { turnSeconds: 30 });
+  const [raja, rani] = [holder(s, 0), holder(s, 1)];
+  game.timeOut();
+  s = game.getLocalGame();
+  assert.equal(s.round.log.at(-1).kind, 'late');
+  assert.ok(!(rani in s.round.revealed), 'the Rani stays a secret');
+  assert.equal(s.round.turnDeadline, null, 'the clock waits until they have the phone');
+  game.timeOut === undefined || assert.equal(s.round.forfeits[raja], true);
+  game.itsMe();
+  s = game.getLocalGame();
+  assert.equal(s.round.revealed[rani], 1);
+  assert.ok(s.round.turnDeadline > Date.now());
+  const before = JSON.stringify(s.round);
+  game.itsMe();
+  assert.equal(JSON.stringify(game.getLocalGame().round), before, 'saying it twice changes nothing');
   await game.quitGame();
 });

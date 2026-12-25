@@ -1,5 +1,5 @@
 // WWE Cards end to end: a real server and real sockets. Card manager, rooms, a full match,
-// privacy, timers, leaving, reconnecting, a server restart, history and the shared profile.
+// privacy, timers, leaving, reconnecting, a server restart, and the shared profile.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -12,7 +12,7 @@ import { BUILT_IN } from '../src/games/wwe/superstars.js';
 delete process.env.DATABASE_URL;
 const BASE_SET = 200; // cards in the built-in set
 const DECK = 48; // the most one match is played with
-const TIMING = { wwe: { dealMs: 30, revealMs: 30, cardMs: 0, graceMs: 0, awayTurnSeconds: 0.25, hostAwayMs: 150 } };
+const TIMING = { wwe: { dealMs: 30, revealMs: 30, cardMs: 0, graceMs: 0, hostAwayMs: 150 } };
 let app, base;
 
 const listen = async (a) => {
@@ -372,7 +372,7 @@ test('a match can’t start alone or with too few cards', async () => {
 
 // ---------- playing
 
-test('a full four-player match: turns, privacy, collecting, history and profile', async () => {
+test('a full four-player match: turns, privacy, collecting and profile', async () => {
   const { players, code } = await room(4);
   const [host, b] = players;
   for (const p of players) p.seen = [];
@@ -389,7 +389,7 @@ test('a full four-player match: turns, privacy, collecting, history and profile'
   assert.equal((await outsider.emit('wwe:pick', { stat: 'rank', turn: 1 })).ok, false);
   close([outsider]);
 
-  await until(() => host.state.match.phase === 'choose');
+  await until(() => players.every((p) => p.state.match?.phase === 'choose'));
   const first = caller(players);
   const other = players.find((p) => p !== first);
   const { turn } = first.state.match;
@@ -451,21 +451,14 @@ test('a full four-player match: turns, privacy, collecting, history and profile'
 
   await app.games.wwe.rooms.settled();
   const winner = players.find((p) => p.id === result.winnerId);
-  const list = (await api('/wwe/history', { token: b.token })).body.matches;
-  assert.equal(list.length, 1);
-  assert.equal(list[0].winner_name, winner.username);
-  assert.equal(list[0].player_count, 4);
-  const full = (await api(`/wwe/history/${list[0].id}`, { token: b.token })).body.match;
-  assert.equal(full.players.length, 4);
-  assert.equal(full.rounds.at(-1).round, result.rounds);
-  assert.deepEqual(full.rounds.map((r) => r.number), full.rounds.map((_, i) => i + 1), 'every comparison was kept');
-  assert.equal(full.result.winnerCards.length, total);
-  assert.equal((await api(`/wwe/history/${list[0].id}`, { token: (await account('nosy')).token })).status, 404);
-
+  assert.deepEqual((await api('/wwe/history', { token: b.token })).body, { matches: [] }, 'the match itself isn’t kept');
+  assert.equal(await app.store.sql.one("SELECT 1 AS x FROM matches WHERE game = 'wwe'"), null);
   const stats = (await api('/stats', { token: winner.token })).body.games;
   assert.equal(stats.wwe.played, 1);
   assert.equal(stats.wwe.wins, 1);
   assert.equal(stats.wwe.winRate, 100);
+  assert.equal(stats.wwe.details.find((d) => d.label === 'Most cards held').value, total);
+  assert.match(stats.wwe.details.find((d) => d.label === 'Biggest win').value, /^\d+ cards$/);
   assert.equal(stats['raja-rani'].played, 0);
 
   // Play again: same room, back to the lobby.
@@ -496,7 +489,7 @@ test('a stat tapped before time ran out still counts when the network is slow', 
   const live = app.games.wwe.rooms.rooms.get(code);
   live.config = { ...live.config, turnSeconds: 0.2 };
   await players[0].emit('wwe:start');
-  await until(() => players[0].state.match?.phase === 'choose');
+  await until(() => players.every((p) => p.state.match?.phase === 'choose'));
   const me = caller(players);
   const { deadline, turn, callable } = me.state.match;
   await new Promise((done) => setTimeout(done, deadline - Date.now() + 80)); // on every phone the clock now says zero
@@ -508,11 +501,33 @@ test('a stat tapped before time ran out still counts when the network is slow', 
   close(players);
 });
 
+test('two missed turns in a row count as gone, but not for somebody who only taps too late', async () => {
+  const { players, code } = await room(2, { nextTurn: 'rotate' });
+  const live = app.games.wwe.rooms.rooms.get(code);
+  live.config = { ...live.config, turnSeconds: 0.1 };
+  const [silent, late] = players;
+  const tries = [];
+  late.socket.on('wwe:state', ({ match: m }) => {
+    // Every time their own turn has just run out, the tap arrives.
+    if (m?.phase === 'reveal' && m.showdown.callerId === late.id && m.showdown.cause === 'timeout') tries.push(late.emit('wwe:pick', { stat: m.showdown.stat, turn: m.turn }));
+  });
+  await silent.emit('wwe:start');
+  await until(() => late.state.players[0].missing?.why === 'idle');
+  await until(() => late.state.match.callerId === silent.id && late.state.match.phase === 'choose' && late.state.match.deadline === null, 6000, 'for the table to wait');
+  assert.equal(late.state.players[1].missing, null);
+  assert.ok(tries.length >= 1 && (await Promise.all(tries)).every((r) => !r.ok), 'a late tap plays nothing');
+  // One tap, and the match goes on.
+  const { turn, callable } = silent.state.match;
+  assert.ok((await silent.emit('wwe:pick', { stat: callable[0], turn })).ok);
+  await until(() => late.state.players.every((p) => !p.missing) && late.state.match.turn > turn);
+  close(players);
+});
+
 test('leaving mid-match: the cards stay in play, and the last player left wins', async () => {
   const { players } = await room(3);
   const [host, b, c] = players;
   await host.emit('wwe:start');
-  await until(() => host.state.match?.phase === 'choose');
+  await until(() => players.every((p) => p.state.match?.phase === 'choose'));
   await c.emit('wwe:leave');
   assert.equal(c.state, null);
   await until(() => host.state.players.length === 2);
@@ -529,40 +544,45 @@ test('leaving mid-match: the cards stay in play, and the last player left wins',
   close(players);
 });
 
-test('dropping out and coming back: the turn is played for you, and your seat is kept', async () => {
+test('dropping out and coming back: your turn waits for you, and your seat is kept', async () => {
   const { players, code } = await room(2);
   await players[0].emit('wwe:start');
-  await until(() => players[0].state.match?.phase === 'choose');
+  await until(() => players.every((p) => p.state.match?.phase === 'choose'));
   const gone = caller(players);
   const here = players.find((p) => p !== gone);
+  const { turn } = here.state.match;
   gone.socket.close();
-  await until(() => here.state.players.find((p) => p.userId === gone.id)?.online === false);
-  await until(() => here.state.match.phase === 'reveal', 4000, 'for the away turn');
-  assert.equal(here.state.match.showdown.cause, 'away');
+  await until(() => here.state.players.find((p) => p.userId === gone.id)?.missing?.why === 'offline');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual([here.state.match.phase, here.state.match.turn, here.state.match.deadline], ['choose', turn, null], 'nothing is played for them');
   await online(gone);
-  await until(() => gone.state?.code === code && here.state.players.every((p) => p.online));
+  await until(() => gone.state?.code === code && here.state.players.every((p) => p.online && !p.missing));
   assert.equal(gone.state.status, 'playing');
+  assert.ok(gone.state.match.deadline > Date.now());
+  assert.equal(gone.state.match.callerId, gone.id);
   close(players);
 });
 
 test('a short drop-out doesn’t cost turn time, and a match with nobody there waits', async () => {
   const { players, code } = await room(2);
   await players[0].emit('wwe:start');
-  await until(() => players[0].state.match?.phase === 'choose');
+  await until(() => players.every((p) => p.state.match?.phase === 'choose'));
   const live = app.games.wwe.rooms.rooms.get(code);
   const who = caller(players);
-  const { deadline } = live.match;
+  const left = live.match.deadline - Date.now();
   who.socket.close();
-  await until(() => live.match.deadline < deadline);
+  await until(() => live.match.deadline === null);
+  await new Promise((r) => setTimeout(r, 250));
   await online(who);
-  await until(() => live.match.deadline === deadline, 3000, 'for the full time to come back');
+  await until(() => live.match.deadline !== null);
+  assert.ok(live.match.deadline - Date.now() > left - 200, 'the clock stood still meanwhile');
 
   close(players);
   await until(() => live.match.deadline === null);
   const { turn } = live.match;
   await new Promise((r) => setTimeout(r, 500));
   assert.equal(live.match.turn, turn, 'nothing was played while everyone was away');
-  await online(players[0]);
+  await Promise.all(players.map((p) => online(p)));
   await until(() => live.match.deadline !== null);
   close(players);
 });
@@ -594,10 +614,10 @@ test('the host can stop a match: most cards wins, or nothing is kept if no round
   assert.ok((await host.emit('wwe:end')).ok);
   await until(() => b.state.status === 'lobby');
   await app.games.wwe.rooms.settled();
-  assert.equal((await api('/wwe/history', { token: b.token })).body.matches.length, 0);
+  assert.equal((await api('/stats', { token: b.token })).body.games.wwe.played, 0);
 
   await host.emit('wwe:start');
-  await until(() => host.state.match?.phase === 'choose');
+  await until(() => players.every((p) => p.state.match?.phase === 'choose'));
   const p = caller(players);
   await p.emit('wwe:pick', { stat: 'rank', turn: p.state.match.turn });
   await host.emit('wwe:end');
@@ -626,12 +646,12 @@ test('renaming shows up at the table, and a deleted account can’t block the st
 test('database trouble during a match never stops the table', async () => {
   const { players, code } = await room(2);
   await players[0].emit('wwe:start');
-  await until(() => players[0].state.match?.phase === 'choose');
-  const { matches } = app.games.wwe.rooms;
-  const real = matches.saveRound;
+  await until(() => players.every((p) => p.state.match?.phase === 'choose'));
+  const { saved } = app.games.wwe.rooms;
+  const real = saved.saveRoom;
   const log = console.error;
   console.error = () => {};
-  matches.saveRound = async () => { throw new Error('database is asleep'); };
+  saved.saveRoom = async () => { throw new Error('database is asleep'); };
   try {
     for (let i = 0; i < 3; i++) {
       await until(() => players[0].state.match.phase === 'choose' && caller(players)?.state.match.phase === 'choose' && caller(players).state.match.turn !== players.lastTurn);
@@ -641,7 +661,7 @@ test('database trouble during a match never stops the table', async () => {
     }
   } finally {
     await app.games.wwe.rooms.settled();
-    matches.saveRound = real;
+    saved.saveRoom = real;
     console.error = log;
   }
   assert.equal(app.games.wwe.rooms.rooms.get(code).status, 'playing');
@@ -716,8 +736,10 @@ test('voice: the room hears you, a private talk stays private, and Raja Rani is 
   // Going offline turns the mic off for the others too, and a new player hears who is talking.
   assert.ok((await a.emit('wwe:voice:status', { live: true })).ok);
   await until(() => c.voice.speakers.length === 1);
+  app.games.wwe.voice.awayMs = 60; // a short break leaves the mic on, a long one doesn't: see voice.test.js
   a.socket.close();
   await until(() => c.voice.speakers.length === 0);
+  app.games.wwe.voice.awayMs = 20_000;
   assert.equal(other.voice?.speakers.length ?? 0, 0);
   assert.ok(players.every((p) => p.rajaRani === 0));
   close([b, c, other]);
@@ -748,7 +770,7 @@ test('a match in progress survives a server restart, cards and all', async () =>
     assert.equal(back?.code, code);
     assert.deepEqual(back.match.decks, decks);
     assert.equal(back.match.deadline, null, 'it waits until someone is back');
-    rooms.connect(users[0].id);
+    for (const u of users) rooms.connect(u.id);
     await until(() => back.match.phase === 'choose' && back.match.deadline > Date.now());
     assert.equal(back.match.round, 2);
   } finally {

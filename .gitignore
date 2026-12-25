@@ -4,9 +4,20 @@ server/data
 .DS_Store
 .env
 
-# the phone app is built separately; only the server and website are deployed
-mobile/
-*.apk
+# never public: the key that signs the phone app, and the app files themselves
+mobile/credentials/
 *.keystore
 keystore.properties
-.claude/
+*.apk
+
+# made again by a build
+mobile/android/
+mobile/ios/
+mobile/dist/
+.expo/
+
+# the skill belongs to the project; other Claude files belong to one computer
+.claude/*
+!.claude/skills/
+!.claude/launch.json
+mobile/.claude/

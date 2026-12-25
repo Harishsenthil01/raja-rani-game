@@ -1,10 +1,10 @@
 // Paper Bingo, as Retro Game sees it: what it's called, its web requests and its live events.
 // See games/index.js for what a game module provides.
 
-import { createMatchStore } from '../../platform/matches.js';
+import { createGameStore } from '../../platform/gameStore.js';
 import { PlayError } from '../../platform/errors.js';
 import { LIMITS, MODES, RULES, defaultConfig } from './config.js';
-import { seenBy } from './record.js';
+import { numbers } from './record.js';
 import { BingoRooms } from './rooms.js';
 
 export const bingo = {
@@ -12,8 +12,9 @@ export const bingo = {
   name: 'Paper Bingo',
 
   async create({ store, emitToUser, timing, onAccountGone }) {
-    const matches = createMatchStore(store.sql, 'bingo');
-    const rooms = new BingoRooms({ store, matches, emitToUser, timing });
+    const saved = createGameStore(store.sql, 'bingo');
+    await saved.takeOver(saved.oldMatches(numbers));
+    const rooms = new BingoRooms({ store, saved, emitToUser, timing });
     rooms.onAccountGone = onAccountGone;
 
     return {
@@ -27,12 +28,7 @@ export const bingo = {
           if (!info) throw new PlayError('No room with that code. Check it and try again.', 404);
           res.json(info);
         }));
-        api.get('/history', wrap(async (req, res) => res.json({ matches: await matches.list(req.user.id) })));
-        api.get('/history/:id', wrap(async (req, res) => {
-          const match = await matches.get(Number(req.params.id) || 0, req.user.id);
-          if (!match) throw new PlayError('Match not found.', 404);
-          res.json({ match: seenBy(match, req.user.id) }); // the other players' sheets stay private
-        }));
+        api.get('/history', (req, res) => res.json({ matches: [] })); // only app 2.0.0 asks; matches aren't kept any more
       },
 
       events: (user) => ({
@@ -40,9 +36,10 @@ export const bingo = {
         'bingo:join': async ({ code }) => ({ code: await rooms.join(user, code) }),
         'bingo:leave': () => rooms.leave(user),
         'bingo:config': ({ config }) => rooms.updateSettings(user, config),
-        'bingo:ready': ({ ready }) => rooms.setReady(user, ready),
+        'bingo:sheet': ({ way, grid, mode }) => rooms.fill(user, { way, grid, mode }),
+        'bingo:ready': ({ ready, mode }) => rooms.setReady(user, ready, mode),
         'bingo:kick': ({ userId }) => rooms.kick(user, userId),
-        'bingo:start': () => rooms.start(user),
+        'bingo:start': ({ mode }) => rooms.start(user, mode),
         'bingo:call': ({ number, turn }) => rooms.call(user, { number, turn }),
         'bingo:end': () => rooms.end(user),
         'bingo:again': () => rooms.again(user),
@@ -50,18 +47,16 @@ export const bingo = {
       }),
 
       async summary(userId) {
-        const t = await matches.totals(userId);
-        const all = await matches.playerStats(userId);
-        const fastest = Math.min(...all.map((s) => Number(s.wonIn) || Infinity));
+        const { played, wins, winRate, best, stats } = await saved.totals(userId);
         return {
-          played: t.played,
-          wins: t.wins,
-          winRate: t.winRate,
+          played,
+          wins,
+          winRate,
           details: [
-            { label: 'Lines completed', value: all.reduce((n, s) => n + (s.lines?.length ?? 0), 0) },
-            { label: 'Most lines in a match', value: t.best },
-            { label: 'Fastest BINGO', value: Number.isFinite(fastest) ? `${fastest} numbers` : '–' },
-            { label: 'Numbers you called', value: all.reduce((n, s) => n + (Number(s.own) || 0), 0) },
+            { label: 'Lines completed', value: stats.lines ?? 0 },
+            { label: 'Most lines in a match', value: best },
+            { label: 'Fastest BINGO', value: stats['min:wonIn'] ? `${stats['min:wonIn']} numbers` : '–' },
+            { label: 'Numbers you called', value: stats.own ?? 0 },
           ],
         };
       },

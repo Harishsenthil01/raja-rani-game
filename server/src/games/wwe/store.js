@@ -1,4 +1,4 @@
-// Card sets, cards and photos in the database. Rooms and match history are in platform/matches.js.
+// Card sets, cards and photos in the database. Rooms and totals are in platform/gameStore.js.
 //
 // The original cards (superstars.js) are fixed: whoever asks, their name, stats and photo never
 // change, in the built-in set and in every copy of it. Players add cards of their own next to them.
@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { PlayError } from '../../platform/errors.js';
 import { BUILT_IN } from './superstars.js';
 import { CARD_LIMITS, cleanAttributes, cleanCard, cleanSetInfo, cleanStats, photoType } from './cards.js';
+import { rowId } from '../../platform/ids.js';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS wwe_sets (
@@ -114,7 +115,7 @@ export async function createCardStore(store, { admins = [] } = {}) {
 
   /** The set, if this player may see it. Other players' sets look the same as missing ones. */
   async function readable(setId, userId, advice = '') {
-    const s = await one(`SELECT s.*, ${COUNTS} FROM wwe_sets s WHERE s.id = $1 AND (s.owner_id IS NULL OR s.owner_id = $2)`, [Number(setId) || 0, userId]);
+    const s = await one(`SELECT s.*, ${COUNTS} FROM wwe_sets s WHERE s.id = $1 AND (s.owner_id IS NULL OR s.owner_id = $2)`, [rowId(setId), userId]);
     if (!s) throw new PlayError(`That card set was not found.${advice}`, 404);
     return s;
   }
@@ -125,7 +126,7 @@ export async function createCardStore(store, { admins = [] } = {}) {
   }
   /** A card in a set the player may change. An original one is only let through to be switched on or off. */
   async function editableCard(cardId, userId, { switching = false } = {}) {
-    const card = await one(`SELECT ${CARD_COLUMNS} FROM wwe_cards WHERE id = $1`, [Number(cardId) || 0]);
+    const card = await one(`SELECT ${CARD_COLUMNS} FROM wwe_cards WHERE id = $1`, [rowId(cardId)]);
     if (!card) throw new PlayError('That card was not found.', 404);
     const set = await editable(card.set_id, userId).catch((e) => {
       throw e.status === 404 ? new PlayError('That card was not found.', 404) : e;
@@ -138,11 +139,16 @@ export async function createCardStore(store, { admins = [] } = {}) {
     if (set.originals) throw new PlayError('This set has original cards in it, and their stats can’t be changed.', 403);
   }
   const stamp = (setId) => query('UPDATE wwe_sets SET updated_at = now() WHERE id = $1', [setId]);
+  const forget = async (userId) => {
+    await query('DELETE FROM wwe_sets WHERE owner_id = $1', [userId]);
+    await query('DELETE FROM wwe_photos WHERE owner_id = $1', [userId]);
+  };
   const dropPhoto = (id) => (id ? query('DELETE FROM wwe_photos p WHERE p.id = $1 AND NOT EXISTS (SELECT 1 FROM wwe_cards c WHERE c.photo_id = p.id)', [id]) : null);
 
   return {
     isAdmin,
 
+    forget,
     async listSets(userId) {
       const rows = await many(`SELECT s.*, ${COUNTS} FROM wwe_sets s WHERE s.owner_id IS NULL OR s.owner_id = $1 ORDER BY s.owner_id IS NOT NULL, s.id`, [userId]);
       return rows.map((s) => publicSet(s, userId));
@@ -230,7 +236,7 @@ export async function createCardStore(store, { admins = [] } = {}) {
       const attr = s.attributes.find((a) => a.key === key);
       if (!attr) throw new PlayError('That stat is not on these cards.');
       const entries = Object.entries(values && typeof values === 'object' ? values : {}).slice(0, CARD_LIMITS.cardsPerSet);
-      const rows = entries.map(([id, v]) => ({ id: Number(id) || 0, value: cleanStats({ [key]: v }, [attr])[key] }));
+      const rows = entries.map(([id, v]) => ({ id: rowId(id), value: cleanStats({ [key]: v }, [attr])[key] }));
       if (rows.some((r) => r.value === null)) throw new PlayError(`Every card needs a ${attr.name}.`);
       await query(
         `UPDATE wwe_cards c SET stats = jsonb_set(c.stats, ARRAY[$2::text], to_jsonb(x.value)), updated_at = now()

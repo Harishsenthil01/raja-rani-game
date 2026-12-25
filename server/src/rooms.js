@@ -2,12 +2,14 @@
 // All mutations run one at a time through `exclusive()`, so concurrent socket
 // events (two players clicking at once, a timer firing mid-guess) can never race.
 
+import { createRajaTotals } from './game/totals.js';
 import crypto from 'node:crypto';
 import { sanitizeConfig, buildDeck, LIMITS } from './game/config.js';
-import { dealRound, applyGuess, applyTimeout, forcedCandidate, candidates, roundResults, viewRound, GameError } from './game/engine.js';
+import { dealRound, applyGuess, applyTimeout, removePlayer, roundResults, targetOf, viewRound, GameError } from './game/engine.js';
+import { AWAY_TOO_LONG, Absence, Farewell } from './platform/absence.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
-const DEFAULT_TIMING = { revealMs: 5000, forcedMs: 2200, awayTurnSeconds: 20, hostAwayMs: 45_000 };
+const DEFAULT_TIMING = { revealMs: 5000, hostAwayMs: 45_000 };
 const TOO_FEW = 'Not enough players left to continue.';
 
 export const normalizeCode = (c) => String(c ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
@@ -15,6 +17,7 @@ export const normalizeCode = (c) => String(c ?? '').toUpperCase().replace(/[^A-Z
 export class RoomManager {
   constructor({ store, emitToUser, timing = {} }) {
     this.store = store;
+    this.totals = createRajaTotals(store.sql); // what everybody has done, added up
     this.emitToUser = emitToUser;
     this.timing = { ...DEFAULT_TIMING, ...timing };
     this.rooms = new Map(); // code -> room
@@ -22,6 +25,8 @@ export class RoomManager {
     this.online = new Map(); // userId -> open socket count
     this.timers = new Map(); // `${code}:${name}` -> timeout
     this.queue = Promise.resolve();
+    this.absence = new Absence(this, timing); // who is missing, and for how long the table waits
+    this.farewell = new Farewell((userId, event, payload) => emitToUser(userId, `room:${event}`, payload));
   }
 
   // ---------- infrastructure
@@ -72,6 +77,7 @@ export class RoomManager {
       for (const p of room.players) if (!p.left) this.userRoom.set(p.userId, room.code);
       if (room.status === 'playing' && room.round?.phase === 'reveal') room.round.phase = 'seeking';
       if (room.round) room.round.turnDeadline = null;
+      this.absence.reset(room);
       this.arm(room);
     }
     return saved.length;
@@ -79,6 +85,7 @@ export class RoomManager {
 
   touch(room) {
     room.updatedAt = Date.now();
+    this.absence.plan(room);
     this.broadcast(room);
     this.setTimer(room, 'persist', 200, () => this.store.saveRoom(room));
   }
@@ -96,6 +103,14 @@ export class RoomManager {
 
   activePlayers(room) {
     return room.players.filter((p) => !p.left);
+  }
+
+  seated(room) {
+    return this.activePlayers(room).map((p) => p.userId);
+  }
+
+  inPlay(room) {
+    return room.status === 'playing' || room.status === 'round_end';
   }
 
   requireRoom(userId) {
@@ -121,6 +136,8 @@ export class RoomManager {
 
   connect(userId) {
     this.online.set(userId, (this.online.get(userId) ?? 0) + 1);
+    this.absence.isThere(userId);
+    this.farewell.back(userId);
     const room = this.roomOf(userId);
     if (room) {
       this.emitToUser(userId, 'room:state', this.stateFor(room, userId));
@@ -138,10 +155,33 @@ export class RoomManager {
     if (room) this.presenceChanged(room, userId);
   }
 
+  /** The phone says whether this game is in front of the player. */
+  setAway(userId, away) {
+    const news = this.absence.setAway(userId, away);
+    const back = !away && this.absence.isThere(userId);
+    const room = this.roomOf(userId);
+    if (room && (news || back)) this.presenceChanged(room, userId);
+  }
+
+  /** These players didn't come back in time. They are out, and the others go on. */
+  async outOfTime(room, userIds) {
+    const all = this.seated(room);
+    for (const id of userIds) {
+      this.farewell.say(id, { code: room.code, playing: this.inPlay(room) }, this.isOnline(id));
+      (room.outed ??= []).push(id);
+    }
+    if (userIds.length < all.length) for (const id of userIds) await this._leave(id, 'away');
+    else {
+      for (const id of userIds) this.emitToUser(id, 'room:none', {});
+      await this.closeRoom(room); // nobody is left to play
+    }
+  }
+
   presenceChanged(room, userId) {
     this.exclusive(() => {
       if (this.rooms.get(room.code) !== room) return;
       this.hostBack(room, userId);
+      this.absence.plan(room);
       this.arm(room, { keepDeadline: true });
       this.watchHost(room);
       this.broadcast(room);
@@ -193,7 +233,7 @@ export class RoomManager {
     return gone.map((p) => p.username);
   }
 
-  /** Save to history. The live table never waits on, or breaks because of, a database problem. */
+  /** The live table never waits on, or breaks because of, a database problem. */
   async record(what, fn) {
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
@@ -245,14 +285,12 @@ export class RoomManager {
         return code;
       }
       if (room.kicked.includes(user.id)) throw new GameError('The host removed you from this room.');
-      const inGame = room.status === 'playing' || room.status === 'round_end';
-      if (!existing) {
-        if (this.activePlayers(room).length >= room.config.maxPlayers) throw new GameError('This room is full.');
-        if (inGame && !room.config.allowLateJoin) throw new GameError('This game has already started. Ask the host to allow late joins.');
-      }
+      if (this.inPlay(room) && room.outed?.includes(user.id)) throw new GameError(AWAY_TOO_LONG);
+      if (this.activePlayers(room).length >= room.config.maxPlayers) throw new GameError('This room is full.');
+      if (this.inPlay(room) && !room.config.allowLateJoin) throw new GameError('This game has already started. Ask the host to allow late joins.');
       if (this.userRoom.get(user.id) !== code) await this._leave(user.id);
-      if (existing) existing.left = false; // rejoining mid-round after leaving
-      else room.players.push({ userId: user.id, username: user.username, joinedAt: Date.now() });
+      room.players.push({ userId: user.id, username: user.username, joinedAt: Date.now() });
+      this.farewell.forget(user.id);
       this.userRoom.set(user.id, code);
       this.watchHost(room);
       this.touch(room);
@@ -264,18 +302,17 @@ export class RoomManager {
     return this.exclusive(() => this._leave(user.id));
   }
 
-  async _leave(userId) {
+  /** `why`: 'left' (they wanted to) or 'away' (they didn't come back in time). */
+  async _leave(userId, why = 'left') {
     const room = this.roomOf(userId);
     this.userRoom.delete(userId);
     if (!room) return;
     const idx = room.players.findIndex((p) => p.userId === userId);
     if (idx === -1) return;
-    const midRound = room.status === 'playing' && room.round?.seats.includes(userId);
-    // A seated player who leaves mid-round keeps their seat (the turn timer plays for
-    // them) and is removed when the round is scored.
-    if (midRound) room.players[idx].left = true;
-    else room.players.splice(idx, 1);
+    const [{ username }] = room.players.splice(idx, 1);
+    this.absence.forget(room, userId);
     this.emitToUser(userId, 'room:none', {});
+    if (this.inPlay(room)) room.news = { id: (room.news?.id ?? 0) + 1, kind: 'out', why, userId, username };
 
     const remaining = this.activePlayers(room);
     if (remaining.length === 0) return this.closeRoom(room);
@@ -284,9 +321,31 @@ export class RoomManager {
       const next = remaining.find((p) => this.isOnline(p.userId)) ?? remaining[0];
       room.hostId = next.userId;
     }
-    if (room.status === 'playing') this.arm(room, { keepDeadline: true });
+    await this.goOnWithout(room, userId, why);
     this.watchHost(room);
     this.touch(room);
+  }
+
+  /** Nobody plays for a player who is gone: their card leaves the round, and with too few players the game ends. */
+  async goOnWithout(room, userId, why) {
+    if (!this.inPlay(room)) return;
+    if (this.activePlayers(room).length < LIMITS.minPlayers) return this.tooFew(room);
+    if (room.status !== 'playing') return;
+    const { round } = room;
+    const changed = removePlayer(round, userId, why);
+    if (round.phase === 'done') {
+      this.clearTimer(room, 'reveal');
+      await this.finishRound(room);
+    } else if (round.phase === 'seeking') this.arm(room, { keepDeadline: !changed });
+  }
+
+  /** The game can't go on with so few. What has been scored decides; without a finished round it's back to the lobby. */
+  async tooFew(room) {
+    for (const name of ['reveal', 'turn']) this.clearTimer(room, name);
+    room.news = { id: (room.news?.id ?? 0) + 1, kind: 'too_few', need: LIMITS.minPlayers };
+    if (room.status === 'playing') room.round = null; // an unfinished round is not scored
+    if (room.game.history.length) return this.finishGame(room, TOO_FEW);
+    Object.assign(room, { status: 'lobby', game: null, round: null });
   }
 
   async closeRoom(room) {
@@ -344,21 +403,17 @@ export class RoomManager {
       buildDeck(room.config, players.length); // throws a readable error if roles don't fit
       const config = structuredClone(room.config);
       room.game = {
-        id: await this.store.createGame({
-          roomCode: room.code,
-          hostId: room.hostId,
-          config,
-          totalRounds: config.rounds,
-          players,
-        }),
+        id: Date.now(),
         config,
         totalRounds: config.rounds,
         totals: Object.fromEntries(players.map((p) => [p.userId, 0])),
+        names: Object.fromEntries(players.map((p) => [p.userId, p.username])), // also of those who leave
         history: [],
         standings: null,
         startedAt: Date.now(),
         finishedAt: null,
       };
+      room.outed = [];
       await this.dealNext(room);
     });
   }
@@ -367,65 +422,50 @@ export class RoomManager {
     const game = room.game;
     const players = this.activePlayers(room);
     for (const p of players) {
-      if (!(p.userId in game.totals)) {
-        game.totals[p.userId] = 0;
-        await this.record('late player', () => this.store.addGamePlayer(game.id, p));
-      }
+      (game.names ??= {})[p.userId] = p.username;
+      game.totals[p.userId] ??= 0;
     }
     room.round = dealRound({ number: game.history.length + 1, playerIds: players.map((p) => p.userId), config: game.config });
     room.status = 'playing';
     this.setTimer(room, 'reveal', this.timing.revealMs, () => {
       if (room.round?.phase !== 'reveal') return;
       room.round.phase = 'seeking';
-      room.round.log.push({ kind: 'start', seekerId: room.round.seekerId, at: Date.now() });
+      room.round.log.push({ kind: 'start', seekerId: room.round.seekerId, seekerRole: room.round.step, targetRole: targetOf(room.round), at: Date.now() });
       this.arm(room);
       this.touch(room);
     });
     this.touch(room);
   }
 
-  /** (Re)arm the forced-move and turn timers for the current seeker. */
+  /** (Re)start the clock of the current seeker. While they are missing the turn waits for them. */
   arm(room, { keepDeadline = false } = {}) {
-    this.clearTimer(room, 'forced');
+    this.absence.plan(room);
     const round = room.round;
-    if (room.status !== 'playing' || round?.phase !== 'seeking') {
+    const full = (room.game?.config.turnSeconds ?? 0) * 1000;
+    if (room.status !== 'playing' || round?.phase !== 'seeking' || !full) {
       this.clearTimer(room, 'turn');
+      if (round) round.turnDeadline = null;
       return;
     }
-    const forced = forcedCandidate(round);
-    if (forced) {
-      this.clearTimer(room, 'turn');
+    const now = Date.now();
+    if (!keepDeadline) round.turnLeft = null;
+    if (this.absence.waitsFor(room, round.seekerId)) {
+      if (round.turnDeadline) round.turnLeft = keepDeadline ? round.turnDeadline - now : full;
       round.turnDeadline = null;
-      this.setTimer(room, 'forced', this.timing.forcedMs, () => this.autoGuess(room, forced, 'forced'));
-      return;
-    }
-    const seeker = room.players.find((p) => p.userId === round.seekerId);
-    const away = !seeker || seeker.left || !this.isOnline(seeker.userId);
-    let seconds = room.game.config.turnSeconds;
-    if (away) seconds = seconds ? Math.min(seconds, this.timing.awayTurnSeconds) : this.timing.awayTurnSeconds;
-    if (!seconds) {
       this.clearTimer(room, 'turn');
-      round.turnDeadline = null;
       return;
     }
-    let deadline = Date.now() + seconds * 1000;
-    if (keepDeadline && round.turnDeadline) deadline = Math.min(round.turnDeadline, deadline);
-    if (keepDeadline && round.turnDeadline && !away) deadline = round.turnDeadline;
-    round.turnDeadline = deadline;
-    // Out of time: the seeker scores 0 this round and the hidden card is revealed.
-    this.setTimer(room, 'turn', Math.max(0, deadline - Date.now()), () => this.timeOut(room));
-  }
-
-  async autoGuess(room, accusedId, cause) {
-    const round = room.round;
-    if (room.status !== 'playing' || round?.phase !== 'seeking') return;
-    applyGuess(round, { seekerId: round.seekerId, accusedId, config: room.game.config, cause });
-    await this.afterMove(room);
+    // Somebody who has just come back gets what was left of their time, and enough of it to see where they are.
+    const left = keepDeadline && round.turnDeadline ? round.turnDeadline - now : round.turnLeft ? Math.min(full, Math.max(round.turnLeft, 10_000)) : full;
+    round.turnLeft = null;
+    round.turnDeadline = now + left;
+    this.setTimer(room, 'turn', Math.max(0, left), () => this.timeOut(room));
   }
 
   async timeOut(room) {
     const round = room.round;
     if (room.status !== 'playing' || round?.phase !== 'seeking') return;
+    this.absence.missedTurn(round.seekerId);
     applyTimeout(round);
     await this.afterMove(room);
   }
@@ -435,7 +475,8 @@ export class RoomManager {
     return this.exclusive(async () => {
       const room = this.requireRoom(user.id);
       if (room.status !== 'playing' || !room.round) throw new GameError('No round is being played.');
-      applyGuess(room.round, { seekerId: user.id, accusedId: Number(accusedId), config: room.game.config, cause: 'player', turn });
+      applyGuess(room.round, { seekerId: user.id, accusedId: Number(accusedId), config: room.game.config, turn });
+      this.absence.isThere(user.id);
       await this.afterMove(room);
     });
   }
@@ -443,7 +484,6 @@ export class RoomManager {
   async afterMove(room) {
     if (room.round.phase === 'done') {
       this.clearTimer(room, 'turn');
-      this.clearTimer(room, 'forced');
       await this.finishRound(room);
     } else {
       this.arm(room);
@@ -453,11 +493,9 @@ export class RoomManager {
 
   async finishRound(room) {
     const { game, round } = room;
-    const names = new Map(room.players.map((p) => [p.userId, p.username]));
-    const results = roundResults(round).map((r) => ({ ...r, username: names.get(r.userId) ?? 'Player' }));
+    const results = roundResults(round).map((r) => ({ ...r, username: room.players.find((p) => p.userId === r.userId)?.username ?? game.names?.[r.userId] ?? 'Player' }));
     for (const r of results) game.totals[r.userId] = (game.totals[r.userId] ?? 0) + r.earned;
     game.history.push({ number: round.number, results, finishedAt: Date.now() });
-    await this.record(`round ${round.number}`, () => this.store.saveRound(game.id, round.number, results, game.totals));
 
     room.players = room.players.filter((p) => !p.left); // drop players who left mid-round
     const enough = this.activePlayers(room).length >= LIMITS.minPlayers;
@@ -467,20 +505,22 @@ export class RoomManager {
 
   async finishGame(room, reason = null) {
     const game = room.game;
-    const names = new Map(room.players.map((p) => [p.userId, p.username]));
+    const names = new Map([...Object.entries(game.names ?? {}).map(([id, name]) => [Number(id), name]), ...room.players.map((p) => [p.userId, p.username])]);
     for (const h of game.history) for (const r of h.results) if (!names.has(r.userId)) names.set(r.userId, r.username);
+    // Whoever left keeps their name and money, but comes after everybody who stayed: a winner played to the end.
+    const here = new Set(this.seated(room));
     const sorted = Object.entries(game.totals)
-      .map(([userId, total]) => ({ userId: Number(userId), username: names.get(Number(userId)) ?? 'Player', total }))
-      .sort((a, b) => b.total - a.total);
+      .map(([id, total]) => ({ userId: Number(id), username: names.get(Number(id)) ?? 'Player', total, left: !here.has(Number(id)) }))
+      .sort((a, b) => a.left - b.left || b.total - a.total);
     let rank = 0;
     game.standings = sorted.map((s, i) => {
-      if (i === 0 || s.total < sorted[i - 1].total) rank = i + 1;
+      if (i === 0 || s.total < sorted[i - 1].total || s.left !== sorted[i - 1].left) rank = i + 1;
       return { ...s, rank };
     });
     game.finishedAt = Date.now();
     game.endReason = reason;
     room.status = 'finished';
-    await this.record('final result', () => this.store.finishGame(game.id, game.standings));
+    await this.record('final result', () => this.totals.add(game));
   }
 
   nextRound(user) {
@@ -490,8 +530,7 @@ export class RoomManager {
       if (room.hostId !== user.id && !hostAway) throw new GameError('Waiting for the host to start the next round.');
       if (room.status !== 'round_end') throw new GameError('The round is not over yet.');
       if (this.activePlayers(room).length < LIMITS.minPlayers) {
-        // Someone left while the results were on screen: the money so far decides.
-        await this.finishGame(room, TOO_FEW);
+        await this.tooFew(room);
         return this.touch(room);
       }
       await this.dealNext(room);
@@ -536,6 +575,7 @@ export class RoomManager {
       const p = room?.players.find((x) => x.userId === userId);
       if (!p) return;
       p.username = username;
+      if (room.game?.names) room.game.names[userId] = username;
       this.touch(room);
     });
   }
@@ -560,6 +600,7 @@ export class RoomManager {
     let reason = null;
     if (!member) {
       if (room.kicked.includes(userId)) reason = 'The host removed you from this room.';
+      else if (this.inPlay(room) && room.outed?.includes(userId)) reason = AWAY_TOO_LONG;
       else if (count >= room.config.maxPlayers) reason = 'This room is full.';
       else if (['playing', 'round_end'].includes(room.status) && !room.config.allowLateJoin) reason = 'This game has already started.';
     }
@@ -596,6 +637,7 @@ export class RoomManager {
         username: p.username,
         online: this.isOnline(p.userId),
         left: Boolean(p.left),
+        missing: this.absence.view(room, p.userId), // { why, until }, or null
         seated: Boolean(room.round?.seats.includes(p.userId)),
         total: game?.totals[p.userId] ?? 0,
       })),
@@ -606,11 +648,13 @@ export class RoomManager {
         totals: game.totals,
         history: game.history,
         standings: game.standings,
+        names: game.names ?? {},
         endReason: game.endReason ?? null,
         startedAt: game.startedAt,
         finishedAt: game.finishedAt,
       },
       round: room.round && room.status !== 'lobby' ? viewRound(room.round, viewerId) : null,
+      news: room.news ?? null, // somebody is out, or there are too few to go on
       serverNow: Date.now(),
     };
   }

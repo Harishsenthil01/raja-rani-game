@@ -4,8 +4,8 @@
 // `npm run copy-rules`.
 //
 //   seats   the players in the order they take turns. It never changes.
-//   grids   userId -> their sheet, written once when the match starts. Only its owner is ever sent it
-//           while the match runs: see viewMatch.
+//   grids   userId -> their sheet. It was filled in before the match, at random or by its owner, and can't
+//           change any more. Only its owner is ever sent it while the match runs: see viewMatch.
 //   called  every number called so far, in order. A sheet has no marks of its own: a number on it is
 //           crossed out if it has been called. So all sheets are always up to date, and nobody can
 //           cross out a number themselves.
@@ -13,7 +13,7 @@
 //           The first line crosses out the B, the second the I, and so on.
 
 import { LIMITS, modeOf } from './config.js';
-import { fullLines, makeGrids, numbersOf } from './grid.js';
+import { fullLines, isSheet, makeGrids, numbersOf } from './grid.js';
 import { PlayError, randomInt } from './host.js';
 
 const isOut = (match, id) => match.out.some((o) => o.userId === id);
@@ -37,16 +37,20 @@ function nextSeat(match, from, pool) {
 
 // ---------- setting up
 
-/** Write everyone's sheet and choose who starts. `playerIds` are in turn order. */
-export function createMatch({ playerIds, config, rng = randomInt, mode = modeOf(config) }) {
+/**
+ * Put everyone's sheet on the table and choose who starts. `playerIds` are in turn order.
+ * `sheets`: userId -> the sheet they filled in. Without it everyone gets a random one.
+ */
+export function createMatch({ playerIds, config, sheets, rng = randomInt, mode = modeOf(config) }) {
   if (playerIds.length < LIMITS.minPlayers) throw new PlayError(`You need at least ${LIMITS.minPlayers} players to start.`);
   const seats = [...playerIds];
+  if (sheets && !seats.every((id) => isSheet(sheets[id], mode))) throw new PlayError('Every sheet has to be full before the match starts.');
   const starterId = config.starter === 'first' ? seats[0] : seats[rng(seats.length)];
   return {
     mode: { ...mode },
     config: { ...config },
     seats,
-    grids: makeGrids(seats, mode, rng),
+    grids: sheets ? Object.fromEntries(seats.map((id) => [id, [...sheets[id]]])) : makeGrids(seats, mode, rng),
     called: [],
     lines: Object.fromEntries(seats.map((id) => [id, []])),
     out: [], // players who left, in that order
@@ -153,12 +157,12 @@ export function timeUp(match, { cause = 'timeout', rng = randomInt } = {}) {
 }
 
 /** A player leaves for good. Their sheet no longer counts and their turns are skipped. */
-export function removePlayer(match, userId) {
+export function removePlayer(match, userId, why = 'left') {
   if (match.phase === 'done' || !match.seats.includes(userId) || isOut(match, userId)) return;
   // The match has just been won: that stands, whoever leaves before the final screen.
   if (match.phase === 'called' && match.last.winners.includes(userId)) return;
   match.out.push({ userId, round: match.round });
-  match.event = { id: (match.event?.id ?? 0) + 1, kind: 'left', userId };
+  match.event = { id: (match.event?.id ?? 0) + 1, kind: 'left', userId, why };
   if (match.phase === 'called') return; // the call on screen stands; advance() sorts out the rest
 
   const here = playing(match);

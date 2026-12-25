@@ -4,9 +4,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { LIMITS, defaultConfig, sanitizeConfig } from '../src/games/ace/config.js';
 import { DECK, cardName, deal, highest, playable, sortHand, suitOf } from '../src/games/ace/deck.js';
-import { advance, begin, createMatch, endMatch, isIdle, nextRound, playCard, playing, removePlayer, stepMs, timeUp, viewMatch } from '../src/games/ace/engine.js';
+import { advance, begin, createMatch, endMatch, nextRound, playCard, playing, removePlayer, stepMs, timeUp, viewMatch } from '../src/games/ace/engine.js';
 import { SEQUENCE, SETS, penaltyCards, penaltyFor, reachedLimit } from '../src/games/ace/penalty.js';
-import { finalRecord, roundRecord } from '../src/games/ace/record.js';
+import { tally } from '../src/games/ace/record.js';
 import { standings } from '../src/games/ace/winner.js';
 
 /** The same "random" numbers every time. */
@@ -90,6 +90,9 @@ test('which cards may be played, and which one is the highest', () => {
   assert.deepEqual(playable(['AS', '3H', '2H'], 'H'), ['3H', '2H']);
   assert.deepEqual(playable(['AS', '3C'], 'H'), ['AS', '3C'], 'without the suit any card goes');
   assert.deepEqual(playable(['AS', '3C'], null), ['AS', '3C'], 'the leader is free');
+  assert.deepEqual(playable(['AS', '2H', '9S', '3C'], null, ['2H', '9S']), ['AS', '3C'], 'what they have just taken waits');
+  assert.deepEqual(playable(['2H', '9S'], null, ['2H', '9S']), ['9S'], 'nothing else in the hand: the card that cut');
+  assert.deepEqual(playable(['2H', '9S'], 'H', ['2H', '9S']), ['2H'], 'following suit comes before everything');
   assert.equal(highest([{ userId: 1, card: '5H' }, { userId: 2, card: '9H' }, { userId: 3, card: 'AS' }]).userId, 2, 'another suit never counts');
   assert.equal(highest([{ userId: 1, card: '10H' }, { userId: 2, card: '9H' }]).userId, 1);
 });
@@ -153,6 +156,59 @@ test('without the suit you cut: play stops at once and the highest card of the s
   assert.equal(m.tally[3].cuts, 1);
   assert.equal(m.tally[2].piles, 1);
   assert.equal(m.tally[2].taken, 3);
+  whole(m);
+});
+
+test('a card never comes straight back: whoever takes a cut pile leads with a card they already had', () => {
+  // As it was reported: a player leads the Two of Hearts, the next one has no heart and cuts, and the Two came again.
+  const m = midway({ 1: ['2H', '5D', 'KC'], 2: ['9S', '4C'], 3: ['8H', '7D'] });
+  play(m, 1, '2H');
+  assert.deepEqual(m.hands[1], ['5D', 'KC'], 'a card that is played is out of the hand at once');
+  play(m, 2, '9S');
+  assert.deepEqual(m.hands[2], ['4C']);
+  whole(m);
+  next(m);
+  assert.deepEqual(m.hands[1], sortHand(['2H', '9S', '5D', 'KC']), 'the pile is in their hand');
+  assert.equal(m.turnId, 1);
+  assert.deepEqual([viewMatch(m, 1).pile, viewMatch(m, 2).pile, viewMatch(m, 3).pile], [['2H', '9S'], [], []], 'only they are told that it waits');
+  for (const card of ['2H', '9S']) assert.throws(() => play(m, 1, card), /just taken that card/);
+  for (let i = 0; i < 4; i++) {
+    const late = structuredClone(m);
+    timeUp(late, { rng: (n) => i % n });
+    assert.ok(['5D', 'KC'].includes(late.table[0].card), 'the clock follows the rule too');
+  }
+  const old = structuredClone(m);
+  delete old.pile; // a match that was saved before there was this rule
+  playCard(old, { userId: 1, card: '2H', turn: old.turn });
+  play(m, 1, '5D');
+  assert.deepEqual(m.pile, []);
+  play(m, 2, '4C');
+  next(m); // cut again: now the first two are like any other card
+  assert.throws(() => play(m, 1, '5D'), /just taken that card/);
+  play(m, 1, '2H');
+  play(m, 3, '8H');
+  whole(m);
+});
+
+test('with nothing but the pile in the hand, the card that cut goes next', () => {
+  const m = midway({ 1: ['2H'], 2: ['9S', '4C'], 3: ['8H', '7D'] });
+  play(m, 1, '2H');
+  play(m, 2, '9S');
+  next(m);
+  assert.throws(() => play(m, 1, '2H'), /just taken that card/);
+  timeUp(m);
+  assert.deepEqual(table(m), ['9S']);
+});
+
+test('the pile waits for its new owner only: if they leave, the next player leads with any card', () => {
+  const m = midway({ 1: ['2H', '5D'], 2: ['9S', '4C'], 3: ['8H', '7D'] });
+  play(m, 1, '2H');
+  play(m, 2, '9S');
+  next(m);
+  removePlayer(m, 1);
+  assert.equal(m.turnId, 2);
+  assert.deepEqual(m.pile, []);
+  play(m, 2, '4C');
   whole(m);
 });
 
@@ -359,20 +415,15 @@ test('who wins: the fewest penalty cards, then the most rounds won, or a shared 
 
 // ---------- the clock
 
-test('out of time: a card that may be played is played, and after two in a row the game stops waiting', () => {
+test('out of time: a card that may be played is played', () => {
   const m = midway({ 1: ['5H', '2C'], 2: ['QH', 'JH', '3C'], 3: ['9H', '8H', '4C'] });
   play(m, 1, '5H');
   timeUp(m, { rng: () => 1 });
   assert.deepEqual(m.table.at(-1), { userId: 2, card: 'JH' }, 'a random one of the hearts');
-  assert.equal(isIdle(m, 2), false);
-  timeUp(m);
-  next(m);
-  timeUp(m);
-  assert.equal(isIdle(m, 2), true, 'twice in a row');
-  assert.deepEqual(viewMatch(m, 1).idle, [2]);
-  m.turnId = 2; m.table = []; m.phase = 'play';
-  play(m, 2, m.hands[2][0]);
-  assert.equal(isIdle(m, 2), false, 'one card played by themselves and they are back');
+  assert.ok(!m.hands[2].includes('JH'));
+  timeUp(m, { rng: () => 0 });
+  assert.deepEqual(m.table.at(-1), { userId: 3, card: '9H' });
+  whole(m);
 });
 
 test('how long each step is shown', () => {
@@ -520,9 +571,17 @@ test('thousands of random rounds with 2 to 8 players: no card is lost or doubled
       const m = createMatch({ playerIds: ids(n), config: config({ rounds, ...extra }), rng });
       let steps = 0;
       let turn = -1;
+      let cut = null; // the pile of the turn that has just been cut
       while (m.phase !== 'done') {
         assert.ok(steps++ < 20000, 'it never ends');
         whole(m);
+        if (m.phase === 'sweep') cut = m.last.kind === 'cut' ? table(m) : null;
+        else if (m.phase !== 'play') cut = null;
+        else if (m.table.length === 1 && cut) {
+          const [{ userId, card }] = m.table;
+          if (cut.includes(card)) assert.deepEqual([card, m.hands[userId].filter((x) => !cut.includes(x))], [cut.at(-1), []], 'a card came straight back');
+          cut = null;
+        }
         if (m.phase === 'deal') begin(m);
         else if (m.phase === 'play') {
           assert.ok(m.turn > turn, 'every turn has a number of its own');
@@ -532,7 +591,7 @@ test('thousands of random rounds with 2 to 8 players: no card is lost or doubled
           if (rng(400) === 0 && playing(m).length > 2) removePlayer(m, m.seats[rng(n)]);
           else {
             turn = m.turn;
-            timeUp(m, { rng, cause: 'player' });
+            timeUp(m, { rng });
           }
         } else {
           if (m.phase === 'result') {
@@ -548,10 +607,10 @@ test('thousands of random rounds with 2 to 8 players: no card is lost or doubled
       assert.ok(winnerIds.length >= 1);
       assert.equal(rows.length, n);
       assert.equal(rows.reduce((s, r) => s + r.penalties, 0), m.log.length);
-      const record = finalRecord(m);
-      assert.equal(record.players.filter((p) => p.rank === 1).length, winnerIds.length);
-      assert.deepEqual(record.players.flatMap((p) => p.stats.penalties).sort((a, b) => a - b), m.log.map((x) => x.round));
-      assert.equal(roundRecord(m.log[0]).penalty, 'AS');
+      const counted = tally(m);
+      assert.equal(counted.filter((p) => p.rank === 1).length, winnerIds.length);
+      assert.equal(counted.reduce((s, p) => s + p.stats.lost, 0), m.log.length);
+      for (const p of counted) assert.equal(p.stats.clean, p.score ? 0 : 1);
       JSON.parse(JSON.stringify(m));
     }
   }

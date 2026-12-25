@@ -14,7 +14,7 @@ before(async () => {
 
 // Wide and high, in points: small and large phones, upright and sideways, a tablet and a window on a computer.
 const SCREENS = [[320, 640], [360, 640], [360, 740], [375, 667], [393, 852], [411, 914], [600, 960], [820, 1180], [897, 1225], [640, 320], [667, 375], [740, 360], [760, 360], [852, 393], [914, 411], [1180, 820], [1280, 720]];
-const MODES = [{ size: 5, numbers: 25 }, { size: 6, numbers: 36 }, { size: 7, numbers: 49 }];
+const MODES = [{ size: 5, numbers: 25 }, { size: 6, numbers: 36 }, { size: 7, numbers: 49 }, { size: 8, numbers: 64 }];
 
 const apart = (a, b) => a.x + a.w <= b.x + 0.5 || b.x + b.w <= a.x + 0.5 || a.y + a.h <= b.y + 0.5 || b.y + b.h <= a.y + 0.5;
 const inside = (r, W, H) => r.x >= -0.5 && r.y >= -0.5 && r.x + r.w <= W + 0.5 && r.y + r.h <= H + 0.5;
@@ -47,6 +47,18 @@ test('5 × 5: the numbers are large enough to tap', opts, () => {
       const slip = Math.min(t.slip.w, t.slip.h);
       const where = `${W} × ${H}, ${others + 1} players: a slip is ${slip.toFixed()}, a box on the sheet ${t.sheet.cell}`;
       assert.ok(Math.max(slip, t.sheet.cell) >= (W > H ? 36 : 29) && Math.min(slip, t.sheet.cell) >= 25, where);
+    }
+  }
+});
+
+test('bigger sheets, played sideways on a phone: a box or a slip is still wide enough for a finger', opts, () => {
+  for (const [W, H] of SCREENS.filter(([w, h]) => w > h)) {
+    for (let others = 1; others <= 7; others++) {
+      for (const mode of MODES.slice(1)) {
+        const t = layout.tableLayout(W, H, { others, ...mode });
+        const most = Math.max(Math.min(t.slip.w, t.slip.h), t.sheet.cell);
+        assert.ok(most >= (H < 350 ? 22 : 27), `${W} × ${H}, ${others + 1} players, ${mode.size} × ${mode.size}: ${most.toFixed(1)}`);
+      }
     }
   }
 });

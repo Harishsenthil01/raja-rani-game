@@ -41,10 +41,22 @@ export function deal(playerIds, rng) {
   return hands;
 }
 
-/** The cards of a hand that may be played: one of the suit that was led, or any card without that suit. */
-export function playable(hand, lead) {
-  const same = lead ? hand.filter((card) => suitOf(card) === lead) : [];
-  return same.length ? same : hand;
+/**
+ * The cards of a hand that may be played: one of the suit that was led, or any card without that suit.
+ *
+ * `pile`: the cards this player has just taken from the table after a cut, in the order they were played. They rest
+ * for one turn: whoever took them leads with a card they already had. So a card never comes straight back to the
+ * table. With nothing but the pile in the hand, the card that cut is led: the cut suit would only be cut again.
+ */
+export function playable(hand, lead, pile = []) {
+  if (lead) {
+    const same = hand.filter((card) => suitOf(card) === lead);
+    return same.length ? same : hand;
+  }
+  const own = hand.filter((card) => !pile.includes(card));
+  if (own.length) return own;
+  const cutter = hand.filter((card) => card === pile.at(-1));
+  return cutter.length ? cutter : hand;
 }
 
 /** The highest card of the suit that was led, out of [{ userId, card }]. Cards of another suit never count. */

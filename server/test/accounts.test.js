@@ -1,18 +1,18 @@
 // Deleted accounts and database trouble must never block a table or crash the server.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { io as connect } from 'socket.io-client';
+import { closeSockets, connect } from './sockets.js';
 import { createApp } from '../src/app.js';
 import { defaultConfig } from '../src/game/config.js';
 
 delete process.env.DATABASE_URL;
 let app, base;
 before(async () => {
-  app = await createApp({ databaseUrl: process.env.TEST_DATABASE_URL, timing: { revealMs: 20, forcedMs: 20, awayTurnSeconds: 1 }, clientDir: '/nonexistent' });
+  app = await createApp({ databaseUrl: process.env.TEST_DATABASE_URL, timing: { revealMs: 20, backMs: 1000 }, clientDir: '/nonexistent' });
   await new Promise((r) => app.server.listen(0, r));
   base = `http://127.0.0.1:${app.server.address().port}`;
 });
-after(() => app.close());
+after(() => { closeSockets(); return app.close(); });
 
 const api = async (path, { token, method = 'GET', body } = {}) => {
   const res = await fetch(base + '/api' + path, {
@@ -48,7 +48,7 @@ async function table(prefix, n, config = {}) {
   return ps;
 }
 const autoplay = (ps) => ps.forEach((p) => p.socket.on('room:state', (s) => {
-  if (s.round?.phase === 'seeking' && s.round.seekerId === p.id && s.round.candidates.length > 1) p.socket.emit('game:guess', { accusedId: s.round.candidates[0] }, () => {});
+  if (s.round?.phase === 'seeking' && s.round.seekerId === p.id && s.round.candidates.length > 0) p.socket.emit('game:guess', { accusedId: s.round.candidates[0] }, () => {});
 }));
 const close = (ps) => ps.forEach((p) => p.socket.close());
 
@@ -85,39 +85,27 @@ test('an account deleted in the middle of a round does not freeze the table', as
   autoplay(ps);
   for (const p of ps) app.io.to(`user:${p.id}`).emit('room:state', app.rooms.stateFor(app.rooms.roomOf(p.id), p.id));
   await until(() => ps[0].state.status === 'finished', 'game finished', 8000);
-  const hist = await api('/history', { token: ps[0].token });
-  assert.equal(hist.body.games.length, 1);
-  assert.equal((await api(`/history/${hist.body.games[0].id}`, { token: ps[0].token })).body.game.rounds.length, 3);
+  const { stats } = (await api('/profile', { token: ps[0].token })).body;
+  assert.deepEqual([stats.games, stats.finished, stats.rounds], [1, 1, 1], 'the others’ game counts');
   close(ps);
 });
 
-test('a database hiccup while saving a round does not freeze the table', async () => {
+test('a database hiccup while the result is saved does not freeze the table', async () => {
   const ps = await table('hiccup', 3);
-  const real = { saveRound: app.store.saveRound, finishGame: app.store.finishGame };
-  app.store.saveRound = app.store.finishGame = async () => { throw new Error('Connection terminated unexpectedly'); };
+  const { add } = app.rooms.totals;
+  app.rooms.totals.add = async () => { throw new Error('Connection terminated unexpectedly'); };
   try {
     autoplay(ps);
     assert.ok((await ps[0].emit('game:start')).ok);
     await until(() => ps[0].state.status === 'finished', 'game finished');
     assert.equal(ps[0].state.game.standings.length, 3);
   } finally {
-    Object.assign(app.store, real);
+    app.rooms.totals.add = add;
   }
   close(ps);
 });
 
-test('a failed start leaves nothing half-saved and can be retried', async () => {
-  const ps = await table('retry', 3);
-  const real = app.store.createGame;
-  app.store.createGame = async () => { throw new Error('database down'); };
-  assert.equal((await ps[0].emit('game:start')).ok, false);
-  assert.equal(ps[0].state.status, 'lobby');
-  app.store.createGame = real;
-  assert.ok((await ps[0].emit('game:start')).ok);
-  close(ps);
-});
-
-test('every table size and every wrong-guess rule plays to the end, and history and profile open', async () => {
+test('every table size and every wrong-guess rule plays to the end, and the profile counts it', async () => {
   const { WRONG_GUESS_RULES } = await import('../src/game/config.js');
   await Promise.all(Object.keys(WRONG_GUESS_RULES).flatMap((rule, r) => [3, 4, 5].map(async (n) => {
     const ps = await table(`t${r}${n}`, n, { wrongGuessRule: rule, rounds: 2 });
@@ -127,9 +115,12 @@ test('every table size and every wrong-guess rule plays to the end, and history 
     assert.ok((await ps[0].emit('game:next')).ok);
     await until(() => ps[0].state.status === 'finished', `${rule}/${n} finish`, 15000);
     for (const p of ps) {
-      const [h, prof] = await Promise.all([api('/history', { token: p.token }), api('/profile', { token: p.token })]);
-      assert.equal(h.body.games.length, 1);
-      assert.equal(prof.body.stats.rounds, 2);
+      const prof = await api('/profile', { token: p.token });
+      const { stats } = prof.body;
+      assert.deepEqual([stats.games, stats.rounds, stats.earned], [1, 2, ps[0].state.game.totals[p.id]]);
+      assert.equal(stats.wins, ps[0].state.game.standings.find((s) => s.userId === p.id).rank === 1 ? 1 : 0);
+      assert.equal(stats.roles.reduce((n, r) => n + r.times, 0), 2);
+      assert.deepEqual((await api('/history', { token: p.token })).body, { games: [] }, 'games themselves aren’t kept; app 2.0.0 still asks');
       assert.equal(prof.body.user.username, p.name);
     }
     // Same room again, straight from the results.

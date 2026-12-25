@@ -6,6 +6,7 @@
 // `exclusive()`, so two taps at once, or a tap and a timer, can never race.
 
 import crypto from 'node:crypto';
+import { AWAY_TOO_LONG, Absence, Farewell } from './absence.js';
 import { PlayError } from './errors.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
@@ -17,21 +18,22 @@ export class GameRooms {
   /**
    * @param game    the game's id; its events are `<id>:state`, `<id>:none` and `<id>:kicked`
    * @param store   accounts
-   * @param matches saved rooms and history, from createMatchStore(sql, game)
+   * @param saved   saved rooms and everybody's totals, from createGameStore(sql, game)
    */
-  constructor({ game, store, matches, emitToUser, timing = {} }) {
+  constructor({ game, store, saved, emitToUser, timing = {} }) {
     this.game = game;
     this.store = store;
-    this.matches = matches;
+    this.saved = saved;
     this.emitToUser = emitToUser;
     this.timing = timing;
     this.rooms = new Map(); // code -> room
     this.userRoom = new Map(); // userId -> code
     this.online = new Map(); // userId -> open socket count
-    this.offlineAt = new Map(); // userId -> when they were last seen
     this.timers = new Map(); // `${code}:${name}` -> timeout
     this.writes = new Map(); // code -> chain of database writes
     this.queue = Promise.resolve();
+    this.absence = new Absence(this, timing); // who is missing, and for how long the table waits
+    this.farewell = new Farewell((userId, event, payload) => this.send(userId, event, payload));
   }
 
   // ---------- hooks: what a game has to supply
@@ -44,10 +46,12 @@ export class GameRooms {
   inPlay(room) { return room.status === 'playing'; }
   /** (Re)start the clock for whatever the match is waiting for. Must be safe to call at any time. */
   arm() {}
-  /** Someone left while a match was running. */
+  /** Someone is out while a match is running. `why`: 'left', or 'away' if they didn't come back in time. */
   playerLeft() {}
   /** Someone took a seat or gave one up (set by the server, e.g. to turn their mic off). */
   onSeat() {}
+  /** Someone is no longer in the room: forget what it kept for them. */
+  vacated() {}
   /** What one player may see. */
   stateFor() { throw new Error('stateFor() is not implemented'); }
 
@@ -122,20 +126,22 @@ export class GameRooms {
   /** Something changed: tell everyone in the room and save it shortly. */
   touch(room) {
     room.updatedAt = Date.now();
+    this.absence.plan(room);
     this.broadcast(room);
     if (this.timers.has(`${room.code}:save`)) return;
     this.setTimer(room, 'save', 200, () => { this.saveNow(room); });
   }
 
   saveNow(room) {
-    return this.background(room, 'room', () => (this.rooms.get(room.code) === room ? this.matches.saveRoom(room) : null));
+    return this.background(room, 'room', () => (this.rooms.get(room.code) === room ? this.saved.saveRoom(room) : null));
   }
 
   async restore() {
-    const saved = await this.matches.loadRooms();
+    const saved = await this.saved.loadRooms();
     for (const room of saved) {
       this.rooms.set(room.code, room);
       for (const p of room.players) this.userRoom.set(p.userId, room.code);
+      this.absence.reset(room);
       this.arm(room);
     }
     return saved.length;
@@ -169,6 +175,7 @@ export class GameRooms {
   /** Why this player can't join, or null. */
   blocked(room, userId) {
     if (room.kicked.includes(userId)) return 'The host removed you from this room.';
+    if (this.inPlay(room) && room.outed?.includes(userId)) return AWAY_TOO_LONG;
     if (this.inPlay(room)) return 'This match has already started. You can join when it ends.';
     if (room.players.length >= this.capacity(room)) return 'This room is full.';
     return null;
@@ -202,16 +209,59 @@ export class GameRooms {
     return room.players.some((p) => this.isOnline(p.userId));
   }
 
-  /** When someone offline was last seen (now, if the server only just started). */
-  offlineSince(userId) {
-    if (!this.offlineAt.has(userId)) this.offlineAt.set(userId, Date.now());
-    return this.offlineAt.get(userId);
+  seated(room) {
+    return room.players.map((p) => p.userId);
+  }
+
+  /** The phone says whether this game is in front of the player. */
+  setAway(userId, away) {
+    const news = this.absence.setAway(userId, away);
+    const back = !away && this.absence.isThere(userId);
+    if (news || back) this.presenceChanged(userId);
+  }
+
+  /** These players didn't come back in time. They are out, and the others go on. */
+  async outOfTime(room, userIds) {
+    const all = this.seated(room);
+    for (const id of userIds) {
+      this.farewell.say(id, { code: room.code, playing: this.inPlay(room) }, this.isOnline(id));
+      (room.outed ??= []).push(id);
+    }
+    if (userIds.length < all.length) for (const id of userIds) await this._leave(id, 'away');
+    else {
+      for (const id of userIds) this.send(id, 'none');
+      await this.closeRoom(room); // nobody is left to play
+    }
+  }
+
+  /**
+   * One clock for a step of the match: `room.clock` is { step, opened, ends }. The time only starts again when the
+   * match has moved on (`step` has changed). While `userId`, whose turn it is, is missing it stands still, and
+   * nobody plays for them. Returns the clock, or null while the table waits.
+   */
+  stepClock(room, step, ms, userId = null) {
+    const now = Date.now();
+    if (room.clock?.step !== step) room.clock = { step, opened: now, ends: now + ms };
+    const { clock } = room;
+    if (userId !== null && this.absence.waitsFor(room, userId)) {
+      clock.stopped ??= now;
+      this.clearTimer(room, 'clock');
+      return null;
+    }
+    if (clock.stopped) {
+      // They are back: the time goes on where it stopped, with enough of it left to see where they are.
+      clock.ends = Math.max(clock.ends + now - clock.stopped, now + Math.min(ms, 10_000));
+      clock.opened = clock.ends - ms;
+      delete clock.stopped;
+    }
+    return clock;
   }
 
   connect(userId) {
     const first = !this.isOnline(userId);
     this.online.set(userId, (this.online.get(userId) ?? 0) + 1);
-    this.offlineAt.delete(userId);
+    this.absence.isThere(userId);
+    this.farewell.back(userId);
     this.sync(userId);
     if (first) this.presenceChanged(userId);
   }
@@ -220,7 +270,6 @@ export class GameRooms {
     const n = (this.online.get(userId) ?? 1) - 1;
     if (n > 0) return void this.online.set(userId, n);
     this.online.delete(userId);
-    this.offlineAt.set(userId, Date.now());
     this.presenceChanged(userId);
   }
 
@@ -230,6 +279,7 @@ export class GameRooms {
     this.exclusive(() => {
       if (this.rooms.get(room.code) !== room) return;
       this.hostBack(room, userId);
+      this.absence.plan(room);
       this.arm(room);
       this.watchHost(room);
       this.broadcast(room);
@@ -350,6 +400,7 @@ export class GameRooms {
         if (reason) throw new PlayError(reason);
         await this._leave(user.id);
         room.players.push({ userId: user.id, username: user.username, ready: false });
+        this.farewell.forget(user.id);
         this.userRoom.set(user.id, code);
         this.watchHost(room);
         this.touch(room);
@@ -379,6 +430,7 @@ export class GameRooms {
       if (!room.players.some((p) => p.userId === id)) throw new PlayError('That player is not in the room.');
       room.players = room.players.filter((p) => p.userId !== id);
       room.kicked.push(id);
+      this.vacated(room, id);
       if (room.hostWas === id) delete room.hostWas;
       this.userRoom.delete(id);
       this.send(id, 'kicked', { code: room.code });
@@ -391,18 +443,24 @@ export class GameRooms {
     return this.exclusive(() => this._leave(user.id));
   }
 
-  async _leave(userId) {
+  /** `why`: 'left' (they wanted to) or 'away' (they didn't come back in time). */
+  async _leave(userId, why = 'left') {
     const room = this.roomOf(userId);
     this.userRoom.delete(userId);
     const player = room?.players.find((p) => p.userId === userId);
     if (!player) return;
     room.players = room.players.filter((p) => p !== player);
+    this.vacated(room, userId);
+    this.absence.forget(room, userId);
     this.send(userId, 'none');
     this.onSeat(userId);
     if (!room.players.length) return this.closeRoom(room);
     if (room.hostWas === userId) delete room.hostWas;
     if (room.hostId === userId) this.makeHost(room, room.players.find((p) => this.isOnline(p.userId)) ?? room.players[0]);
-    if (this.inPlay(room)) await this.playerLeft(room, player);
+    if (this.inPlay(room)) {
+      room.news = { id: (room.news?.id ?? 0) + 1, kind: 'out', why, userId, username: player.username };
+      await this.playerLeft(room, player, why);
+    }
     this.watchHost(room);
     this.touch(room);
   }
@@ -411,8 +469,7 @@ export class GameRooms {
     this.clearAllTimers(room);
     this.rooms.delete(room.code);
     for (const p of room.players) if (this.userRoom.get(p.userId) === room.code) this.userRoom.delete(p.userId);
-    this.closed?.(room);
-    await this.background(room, 'closed room', () => this.matches.deleteRoom(room.code));
+    await this.background(room, 'closed room', () => this.saved.deleteRoom(room.code));
   }
 
   /** Close rooms nobody has touched for a while and nobody is connected to. */

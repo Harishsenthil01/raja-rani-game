@@ -3,11 +3,16 @@
 // The app runs a copy of this file for Pass & Play: after a change, run `npm run copy-rules`.
 
 /**
- * The kinds of game. The size of the grid comes from here and never from the number of players.
- * Every completed line crosses out one of the letters, and the last letter wins.
- * A bigger game later is one more line, such as { id: 'big', name: 'Big', size: 6, numbers: 36, letters: 'BINGO' }.
+ * The sizes of sheet. The host picks one for the whole room, because everyone plays with the same numbers.
+ * It never depends on how many players there are. Every completed line crosses out one of the letters, and
+ * the last letter wins: a sheet with 6 boxes in a row needs 6 lines, so its word has one O more.
  */
-export const MODES = [{ id: 'standard', name: 'Standard', size: 5, numbers: 25, letters: 'BINGO' }];
+export const MODES = [
+  { id: 'standard', name: '5 × 5', size: 5, numbers: 25, letters: 'BINGO' },
+  { id: 'six', name: '6 × 6', size: 6, numbers: 36, letters: 'BINGOO' },
+  { id: 'seven', name: '7 × 7', size: 7, numbers: 49, letters: 'BINGOOO' },
+  { id: 'eight', name: '8 × 8', size: 8, numbers: 64, letters: 'BINGOOOO' },
+];
 
 export const LIMITS = {
   minPlayers: 2,

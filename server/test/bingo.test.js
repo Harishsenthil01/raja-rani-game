@@ -1,5 +1,5 @@
 // Paper Bingo end to end: a real server and real sockets. Rooms, whole matches with 2 to 8 players,
-// private sheets, cheating, timers, leaving, reconnecting, a server restart, history and the profile.
+// private sheets, cheating, timers, leaving, reconnecting, a server restart, and the profile.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,10 +7,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { io as connect } from 'socket.io-client';
 import { createApp } from '../src/app.js';
-import { fullLines } from '../src/games/bingo/grid.js';
+import { MODES } from '../src/games/bingo/config.js';
+import { fullLines, gridFrom, isSheet } from '../src/games/bingo/grid.js';
 
 delete process.env.DATABASE_URL;
-const TIMING = { bingo: { startMs: 20, callMs: 8, lineMs: 2, winMs: 10, graceMs: 0, awayTurnSeconds: 0.25, hostAwayMs: 150 } };
+const TIMING = { bingo: { startMs: 20, callMs: 8, lineMs: 2, winMs: 10, graceMs: 0, hostAwayMs: 150 } };
 const ALL = Array.from({ length: 25 }, (_, i) => i + 1);
 let app, base;
 
@@ -61,7 +62,23 @@ const until = async (fn, ms = 6000, what = '') => {
     await new Promise((r) => setTimeout(r, 2));
   }
 };
-/** Players in a room, ready to start. The first one is the host. */
+/** A random sheet and Ready, for each of them. */
+async function getReady(players, everybody = true) {
+  for (const p of players) {
+    const { mode } = p.state.config;
+    for (const [event, payload] of [['bingo:sheet', { mode, way: 'random' }], ['bingo:ready', { mode, ready: true }]]) {
+      const res = await p.emit(event, payload);
+      assert.ok(res.ok, res.error);
+    }
+  }
+  if (everybody) await until(() => players.every((p) => p.state.players.every((x) => x.ready)), 6000, 'until everybody is ready');
+}
+const start = async (players, host = players[0]) => {
+  await getReady(players);
+  const res = await host.emit('bingo:start', { mode: host.state.config.mode });
+  assert.ok(res.ok, res.error);
+};
+/** Players in a waiting room. The first one is the host. */
 async function room(n, config = {}) {
   const players = await Promise.all(Array.from({ length: n }, (_, i) => player(`p${i}`)));
   const { ok, code, error } = await players[0].emit('bingo:create', { config: { maxPlayers: Math.max(n, 2), ...config } });
@@ -72,13 +89,12 @@ async function room(n, config = {}) {
 }
 async function started(n, config) {
   const r = await room(n, config);
-  const res = await r.players[0].emit('bingo:start');
-  assert.ok(res.ok, res.error);
+  await start(r.players);
   await until(() => r.players.every((p) => p.state?.match?.phase === 'choose'), 6000, 'for the first turn');
   return r;
 }
 const caller = (players) => players.find((p) => p.id === p.state?.match?.callerId && p.state.match.phase === 'choose');
-const free = (p) => ALL.filter((n) => !p.state.match.called.includes(n));
+const free = (p) => Array.from({ length: p.state.match.mode.numbers }, (_, i) => i + 1).filter((n) => !p.state.match.called.includes(n));
 const close = (players) => players.forEach((p) => p.socket.close());
 /** Everyone calls in turn until it's over. `pick` chooses the number. */
 async function playOut(players, pick = (p) => free(p)[Math.floor(Math.random() * free(p).length)]) {
@@ -99,7 +115,9 @@ async function playOut(players, pick = (p) => free(p)[Math.floor(Math.random() *
 test('the app is told about Paper Bingo, next to the other games', async () => {
   const { body } = await api('/meta');
   assert.equal(body.games.bingo.name, 'Paper Bingo');
-  assert.deepEqual(body.games.bingo.modes, [{ id: 'standard', name: 'Standard', size: 5, numbers: 25, letters: 'BINGO' }]);
+  assert.deepEqual(body.games.bingo.modes.map((m) => [m.size, m.numbers, m.letters.length]), [[5, 25, 5], [6, 36, 6], [7, 49, 7], [8, 64, 8]]);
+  assert.equal(body.games.bingo.modes[0].id, 'standard', 'rooms and saved rules from before keep their size');
+  assert.equal(body.games.bingo.defaultConfig.mode, 'standard');
   assert.equal(body.games.bingo.minPlayers, 2);
   assert.equal(body.games.bingo.defaultConfig.tieRule, 'shared');
   assert.equal(body.games.wwe.name, 'WWE Cards');
@@ -129,12 +147,215 @@ test('rooms: a name if you like, a code to join with, a limit, and only the host
   await until(() => c.state.config.turnSeconds === 45);
   assert.equal((await api(`/lobby/${code}`, { token: d.token })).body.game, 'bingo');
 
-  assert.ok((await b.emit('bingo:ready', { ready: true })).ok);
+  await getReady([b], false);
   await until(() => host.state.players.find((p) => p.userId === b.id).ready);
   assert.ok((await host.emit('bingo:kick', { userId: c.id })).ok);
   await until(() => c.kicked);
   assert.match((await c.emit('bingo:join', { code })).error, /removed you/);
   close([host, b, c, d]);
+});
+
+// ---------- the sheets before a match
+
+test('nobody can start until everybody has a full sheet and is ready, the host too', async () => {
+  const { players: [a, b, c] } = await room(3);
+  const mode = 'standard';
+  assert.ok(a.state.players.every((p) => !p.ready), 'nobody is ready by themselves, not even the host');
+  assert.equal(a.state.sheet, null);
+  assert.match((await a.emit('bingo:ready', { mode, ready: true })).error, /Fill in your sheet first/);
+  assert.match((await a.emit('bingo:start', { mode })).error, /^Not ready yet: p0_\w+, p1_\w+, p2_\w+\./);
+
+  // At random: the server writes it. It can be written again until they are ready.
+  assert.ok((await a.emit('bingo:sheet', { mode, way: 'random' })).ok);
+  await until(() => a.state.sheet);
+  const first = a.state.sheet.grid;
+  assert.ok(isSheet(first, MODES[0]));
+  assert.equal(a.state.players[0].ready, false, 'a full sheet still has to be confirmed');
+  assert.ok((await a.emit('bingo:sheet', { mode, way: 'random' })).ok);
+  await until(() => String(a.state.sheet.grid) !== String(first));
+
+  // Their own: 1 to 25 in the order the boxes were tapped.
+  const places = [12, 0, 4, 20, 24, 6, 7, 8, 11, 13, 16, 17, 18, 1, 2, 3, 5, 9, 10, 14, 15, 19, 21, 22, 23];
+  const own = gridFrom(places, MODES[0]);
+  assert.equal(own[12], 1);
+  assert.equal(own[23], 25);
+  assert.ok((await b.emit('bingo:sheet', { mode, way: 'own', grid: own })).ok);
+  await until(() => b.state.sheet);
+  assert.deepEqual(b.state.sheet, { way: 'own', grid: own });
+
+  for (const p of [a, b]) assert.ok((await p.emit('bingo:ready', { mode, ready: true })).ok);
+  await until(() => c.state.players.filter((p) => p.ready).length === 2);
+  assert.match((await a.emit('bingo:start', { mode })).error, /^Not ready yet: p2_\w+\./);
+  assert.match((await b.emit('bingo:start', { mode })).error, /Only the host/);
+  await getReady([c], false);
+  assert.ok((await a.emit('bingo:start', { mode })).ok);
+  await until(() => [a, b, c].every((p) => p.state.match));
+  assert.deepEqual(b.state.match.mine.grid, own, 'they play with exactly the sheet they filled in');
+  assert.equal(b.state.sheet, null);
+  assert.match((await b.emit('bingo:sheet', { mode, way: 'random' })).error, /already started/);
+  assert.match((await b.emit('bingo:ready', { mode, ready: false })).error, /already started/);
+  assert.deepEqual(b.state.match.mine.grid, own);
+  close([a, b, c]);
+});
+
+test('an incomplete or made-up sheet is refused, whatever the phone says', async () => {
+  const { players: [a, b] } = await room(2);
+  const mode = 'standard';
+  const twice = [...ALL.slice(0, 24), 1];
+  const bad = [undefined, null, 'x', {}, [], ALL.slice(0, 24), [...ALL, 26], twice, [...ALL.slice(0, 24), 26], [...ALL.slice(0, 24), 0], [...ALL.slice(0, 24), null], ALL.map(String), [...ALL.slice(0, 24), 24.5], Array(25), Object.assign(Array(25), { 0: 1 }), Array.from({ length: 36 }, (_, i) => i + 1)];
+  for (const grid of bad) assert.match((await a.emit('bingo:sheet', { mode, way: 'own', grid })).error, /not complete/, JSON.stringify(grid));
+  assert.equal(a.state.sheet, null);
+  assert.match((await a.emit('bingo:ready', { mode, ready: true })).error, /Fill in your sheet first/);
+
+  // One that is there stays when a bad one is sent, and can be put away.
+  assert.ok((await a.emit('bingo:sheet', { mode, way: 'own', grid: ALL })).ok);
+  assert.ok(!(await a.emit('bingo:sheet', { mode, way: 'own', grid: twice })).ok);
+  await until(() => a.state.sheet);
+  assert.deepEqual(a.state.sheet.grid, ALL);
+  assert.ok((await a.emit('bingo:sheet', { mode, way: null })).ok);
+  await until(() => a.state.sheet === null);
+  close([a, b]);
+});
+
+test('ready means locked: the sheet only changes after they take it back', async () => {
+  const { players: [a, b] } = await room(2);
+  const mode = 'standard';
+  await getReady([a, b]);
+  const { grid } = a.state.sheet;
+  for (const payload of [{ way: 'random' }, { way: 'own', grid: ALL }, { way: null }, {}]) assert.match((await a.emit('bingo:sheet', { mode, ...payload })).error, /locked/);
+  assert.deepEqual(a.state.sheet.grid, grid);
+  assert.ok((await a.emit('bingo:ready', { mode, ready: false })).ok);
+  await until(() => !b.state.players[0].ready);
+  assert.deepEqual(a.state.sheet.grid, grid, 'taking Ready back keeps the sheet until they change it');
+  assert.match((await a.emit('bingo:start', { mode })).error, /^Not ready yet: p0/);
+  assert.ok((await a.emit('bingo:sheet', { mode, way: 'own', grid: ALL })).ok);
+  assert.ok((await a.emit('bingo:ready', { mode, ready: true })).ok);
+  assert.ok((await a.emit('bingo:start', { mode })).ok);
+  await until(() => a.state.match);
+  assert.deepEqual(a.state.match.mine.grid, ALL);
+  close([a, b]);
+});
+
+test('before the match the others see a name and Ready or not, and nothing of a sheet', async () => {
+  const { players } = await room(3);
+  await getReady(players);
+  await until(() => players.every((p) => p.state.sheet));
+  players.forEach((p, i) => {
+    for (const s of p.seen) for (const x of s.players) assert.deepEqual(Object.keys(x).sort(), ['missing', 'online', 'ready', 'userId', 'username']);
+    const all = JSON.stringify(p.seen);
+    players.forEach((other, k) => {
+      if (k === i) return;
+      const { grid } = other.state.sheet;
+      for (let row = 0; row < 25; row += 5) assert.ok(!all.includes(`${grid.slice(row, row + 5)}`), 'a row of someone else’s sheet');
+    });
+  });
+  // Nobody can ask for one, or fill in one for somebody else.
+  const [a, b] = players;
+  const { grid } = b.state.sheet;
+  assert.ok((await a.emit('bingo:ready', { mode: 'standard', ready: false })).ok);
+  assert.ok((await a.emit('bingo:sheet', { mode: 'standard', way: 'own', grid: ALL, userId: b.id, me: b.id })).ok);
+  await until(() => String(a.state.sheet.grid) === String(ALL));
+  assert.deepEqual(b.state.sheet.grid, grid);
+  const info = await api(`/bingo/rooms/${a.state.code}`, { token: (await account('nosy')).token });
+  assert.ok(info.body.players === 3 && !JSON.stringify(info.body).includes('grid'));
+  close(players);
+});
+
+test('another size clears every sheet and every Ready; other rules leave them alone', async () => {
+  const { players: [a, b] } = await room(2);
+  await getReady([a, b]);
+  assert.ok((await a.emit('bingo:config', { config: { ...a.state.config, turnSeconds: 45 } })).ok);
+  await until(() => b.state.config.turnSeconds === 45);
+  assert.ok(b.state.players.every((p) => p.ready) && b.state.sheet);
+  assert.match((await b.emit('bingo:config', { config: { ...a.state.config, mode: 'eight' } })).error, /Only the host/);
+  assert.match((await a.emit('bingo:config', { config: { ...a.state.config, mode: 'nine' } })).error, /not available/);
+  assert.ok((await a.emit('bingo:config', { config: { ...a.state.config, mode: 'eight' } })).ok);
+  await until(() => b.state.config.mode === 'eight');
+  assert.ok(b.state.players.every((p) => !p.ready) && b.state.sheet === null && a.state.sheet === null);
+  // Someone who was still filling in the old size is told, instead of getting a wrong sheet.
+  assert.match((await b.emit('bingo:sheet', { mode: 'standard', way: 'own', grid: ALL })).error, /just changed the size/);
+  assert.match((await b.emit('bingo:ready', { mode: 'standard', ready: true })).error, /just changed the size/);
+  assert.match((await b.emit('bingo:sheet', { mode: 'eight', way: 'own', grid: ALL })).error, /not complete/);
+  close([a, b]);
+});
+
+for (const { id: mode, size, numbers } of MODES) {
+  test(`${size} × ${size}: a whole match with ${numbers} numbers, won with ${size} lines`, async () => {
+    const { players } = await room(3, { mode });
+    const [a, b, c] = players;
+    const own = gridFrom(Array.from({ length: numbers }, (_, i) => (i * 5 + 3) % numbers).filter((x, i, all) => all.indexOf(x) === i).concat(Array.from({ length: numbers }, (_, i) => i)).filter((x, i, all) => all.indexOf(x) === i), { size });
+    assert.ok((await b.emit('bingo:sheet', { mode, way: 'own', grid: own })).ok);
+    assert.ok((await b.emit('bingo:ready', { mode, ready: true })).ok);
+    await getReady([a, c], false);
+    assert.ok((await a.emit('bingo:start', { mode })).ok);
+    await until(() => players.every((p) => p.state.match?.phase === 'choose'));
+    assert.deepEqual(b.state.match.mine.grid, own);
+    for (const p of players) assert.ok(isSheet(p.state.match.mine.grid, { size, numbers }));
+    const turn = caller(players);
+    assert.match((await turn.emit('bingo:call', { number: numbers + 1, turn: turn.state.match.turn })).error, new RegExp(`from 1 to ${numbers}`));
+    await playOut(players);
+    const { result, progress, called } = a.state.match;
+    assert.equal(result.reason, 'bingo');
+    for (const w of result.winnerIds) assert.ok(progress[w] >= size);
+    for (const p of players) {
+      assert.equal(fullLines(p.state.match.mine.grid, called, size).length, progress[p.id]);
+      for (const s of p.seen.filter((x) => x.status === 'playing' && x.match.phase === 'choose')) assert.ok(Object.values(s.match.progress).every((n) => n < size), 'it ends with the line that wins');
+    }
+    await app.games.bingo.rooms.settled();
+    assert.equal((await api('/stats', { token: a.token })).body.games.bingo.details.find((d) => d.label === 'Most lines in a match').value, progress[a.id]);
+    close(players);
+  });
+}
+
+test('leaving before the start: the list and the start follow, and a sheet leaves with its owner', async () => {
+  const { players: [a, b, c], code } = await room(3);
+  const mode = 'standard';
+  await getReady([a, b], false);
+  assert.match((await a.emit('bingo:start', { mode })).error, /^Not ready yet: p2/);
+  assert.ok((await c.emit('bingo:leave')).ok);
+  await until(() => a.state.players.length === 2);
+  assert.ok(a.state.players.every((p) => p.ready), 'now it can start');
+  assert.ok((await b.emit('bingo:leave')).ok);
+  await until(() => a.state.players.length === 1);
+  assert.deepEqual(Object.keys(app.games.bingo.rooms.rooms.get(code).sheets), [String(a.id)]);
+  assert.match((await a.emit('bingo:start', { mode })).error, /at least 2 players/);
+  assert.ok((await b.emit('bingo:join', { code })).ok);
+  await until(() => a.state.players.length === 2);
+  assert.equal(a.state.players[1].ready, false, 'whoever comes back starts with an empty sheet');
+  assert.match((await a.emit('bingo:start', { mode })).error, /^Not ready yet: p1/);
+  close([a, b, c]);
+});
+
+test('a confirmed sheet is still there after losing the connection, and after the server restarted', async () => {
+  const { players: [a, b], code } = await room(2);
+  await getReady([a, b]);
+  const { grid } = b.state.sheet;
+  b.socket.close();
+  await until(() => !a.state.players[1].online);
+  assert.ok(a.state.players[1].ready, 'offline for a moment is still ready');
+  await online(b);
+  await until(() => b.state);
+  assert.deepEqual(b.state.sheet, { way: 'random', grid });
+  assert.ok(b.state.players[1].ready);
+
+  await new Promise((r) => { setTimeout(r, 260); }); // rooms are saved a moment after a change
+  await app.games.bingo.rooms.settled();
+  const [saved] = (await app.games.bingo.rooms.saved.loadRooms()).filter((r) => r.code === code);
+  assert.deepEqual(saved.sheets[b.id], { way: 'random', grid, ready: true });
+  close([a, b]);
+});
+
+test('phones with app 2.0.0 don’t know about sheets: they get a random one and play along', async () => {
+  const { players: [a, b, c] } = await room(3);
+  assert.match((await a.emit('bingo:start')).error, /^Not ready yet: p1_\w+, p2_\w+\./, 'an old host is ready by tapping Start');
+  assert.ok((await b.emit('bingo:ready', { ready: true })).ok);
+  assert.ok((await b.emit('bingo:ready', { ready: false })).ok);
+  assert.ok((await b.emit('bingo:ready', { ready: true })).ok);
+  await getReady([c], false);
+  assert.ok((await a.emit('bingo:start')).ok);
+  await until(() => [a, b, c].every((p) => p.state.match));
+  for (const p of [a, b, c]) assert.ok(isSheet(p.state.match.mine.grid, MODES[0]));
+  close([a, b, c]);
 });
 
 // ---------- whole matches
@@ -230,45 +451,22 @@ test('cheating: out of turn, twice, a used number, or made-up numbers', async ()
   close([...players, outsider]);
 });
 
-test('the winner page shows the winner’s sheet; the history keeps everything and stays private', async () => {
-  const { players, code } = await started(3, { name: 'Lunch break' });
+test('the winner page shows the winner’s sheet; the match is added up for everybody, and isn’t kept', async () => {
+  const { players } = await started(3, { name: 'Lunch break' });
   await playOut(players);
-  const { result, sheets, called } = players[0].state.match;
+  const { result, sheets, progress } = players[0].state.match;
   for (const id of result.winnerIds) assert.deepEqual(sheets[id].grid, players.find((p) => p.id === id).state.match.mine.grid);
   await app.games.bingo.rooms.settled();
-
   for (const p of players) {
-    const { body } = await api('/bingo/history', { token: p.token });
-    assert.equal(body.matches.length, 1);
-    const [m] = body.matches;
-    assert.equal(m.room_code, code);
-    assert.equal(m.player_count, 3);
-    assert.equal(m.settings.config.name, 'Lunch break');
-    assert.equal(m.my_score, players[0].state.match.progress[p.id]);
-    assert.ok(m.ended_at);
-
-    const { match } = (await api(`/bingo/history/${m.id}`, { token: p.token })).body;
-    assert.deepEqual(match.settings.order, players.map((x) => x.id));
-    assert.deepEqual(match.rounds.map((r) => [r.number, r.called]), called.map((n, i) => [i + 1, n]));
-    assert.deepEqual(match.result.called, called);
-    for (const x of match.players) {
-      assert.equal(x.stats.letters, Math.min(5, x.score));
-      assert.equal('grid' in x.stats, x.user_id === p.id || result.winnerIds.includes(x.user_id));
-      assert.equal(match.rounds.reduce((sum, r) => sum + (r.gained[x.user_id] ?? 0), 0), x.score);
-    }
     const stats = (await api('/stats', { token: p.token })).body.games;
     assert.equal(stats.bingo.played, 1);
     assert.equal(stats.bingo.wins, result.winnerIds.includes(p.id) ? 1 : 0);
+    assert.equal(stats.bingo.details.find((d) => d.label === 'Lines completed').value, progress[p.id]);
     assert.equal(stats.wwe.played, 0);
     assert.equal(stats['raja-rani'].played, 0);
+    assert.deepEqual((await api('/bingo/history', { token: p.token })).body, { matches: [] });
   }
-  // Every player's sheet is stored, even if only some of it is shown.
-  const stored = await app.store.sql.many('SELECT mp.stats FROM match_players mp JOIN matches m ON m.id = mp.match_id WHERE m.room_code = $1', [code]);
-  assert.equal(stored.length, 3);
-  for (const row of stored) assert.deepEqual([...row.stats.grid].sort((a, b) => a - b), ALL);
-  const stranger = await account('stranger');
-  const { id } = (await api('/bingo/history', { token: players[0].token })).body.matches[0];
-  assert.equal((await api(`/bingo/history/${id}`, { token: stranger.token })).status, 404);
+  assert.equal(await app.store.sql.one("SELECT 1 AS x FROM matches WHERE game = 'bingo'"), null, 'nobody’s sheet stays in the database');
   close(players);
 });
 
@@ -301,8 +499,9 @@ test('play again: the same players get new sheets', async () => {
   assert.match((await players[1].emit('bingo:again')).error, /Only the host/);
   assert.ok((await players[0].emit('bingo:again')).ok);
   await until(() => players.every((p) => p.state.status === 'lobby' && !p.state.match));
-  assert.deepEqual(players[0].state.players.map((p) => p.ready), [true, false]);
-  assert.ok((await players[0].emit('bingo:start')).ok);
+  assert.deepEqual(players[0].state.players.map((p) => p.ready), [false, false]);
+  assert.ok(players.every((p) => p.state.sheet === null), 'the old sheets are gone');
+  await start(players);
   await until(() => players.every((p) => p.state.match?.phase === 'choose'));
   players.forEach((p, i) => assert.notDeepEqual(p.state.match.mine.grid, first[i]));
   assert.deepEqual(players[0].state.match.called, []);
@@ -341,28 +540,25 @@ test('a number tapped before time ran out still counts when the network is slow'
   close(players);
 });
 
-test('dropping out and coming back: the same sheet with every mark, and the turns were played for them', async () => {
-  const { players } = await started(3);
+test('dropping out and coming back: the same sheet with every mark, and nobody has called for them', async () => {
+  const { players } = await started(3, { starter: 'first' });
   const gone = players[1];
   const sheet = gone.state.match.mine.grid;
   gone.socket.close();
-  await until(() => players[0].state.players.find((p) => p.userId === gone.id).online === false);
-  const here = [players[0], players[2]];
-  // Two rounds go by without them.
-  while (players[0].state.match.round < 3) {
-    const p = caller(here);
-    if (p && p.state.match.called.length < 9) await p.emit('bingo:call', { number: free(p)[0], turn: p.state.match.turn });
-    await new Promise((r) => setTimeout(r, 5));
-  }
-  const theirs = players[0].state.match.calls.filter((c) => c.callerId === gone.id);
-  assert.ok(theirs.length >= 1);
-  assert.ok(theirs.every((c) => c.cause === 'away'));
+  await until(() => players[0].state.players.find((p) => p.userId === gone.id).missing?.why === 'offline');
+  const first = players[0];
+  assert.ok((await first.emit('bingo:call', { number: 7, turn: first.state.match.turn })).ok);
+  await until(() => first.state.match.phase === 'choose' && first.state.match.callerId === gone.id);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.deepEqual(first.state.match.called, [7], 'the table waits');
+  assert.equal(first.state.match.deadline, null);
   await online(gone);
-  await until(() => gone.state);
+  await until(() => gone.state?.match?.deadline);
   assert.deepEqual(gone.state.match.mine.grid, sheet);
-  assert.deepEqual(gone.state.match.mine.lines.length, fullLines(sheet, gone.state.match.called, 5).length);
-  assert.deepEqual(gone.state.match.called, players[0].state.match.called.slice(0, gone.state.match.called.length));
+  assert.deepEqual(gone.state.match.called, [7]);
+  assert.equal(gone.state.match.callerId, gone.id, 'and it is still their turn');
   await playOut(players);
+  assert.ok(players[0].state.match.calls.every((c) => c.cause === 'player'));
   close(players);
 });
 
@@ -374,7 +570,7 @@ test('with nobody there the match waits, and goes on when someone is back', asyn
   await new Promise((res) => setTimeout(res, 400)); // longer than an offline player's turn
   assert.equal(r.match.called.length, 0);
   assert.equal(r.match.deadline, null);
-  await online(players[0]);
+  await Promise.all(players.map((p) => online(p)));
   await until(() => players[0].state?.match.deadline);
   assert.ok(players[0].state.match.deadline > Date.now());
   close(players);
@@ -399,7 +595,10 @@ test('if the host disappears, someone who is there takes over', async () => {
   const { players } = await room(3);
   players[0].socket.close();
   await until(() => players[1].state.hostId === players[1].id);
-  assert.ok((await players[1].emit('bingo:start')).ok);
+  await getReady(players.slice(1), false);
+  assert.match((await players[1].emit('bingo:start', { mode: 'standard' })).error, /^Not ready yet: p0/);
+  assert.ok((await players[1].emit('bingo:kick', { userId: players[0].id })).ok);
+  assert.ok((await players[1].emit('bingo:start', { mode: 'standard' })).ok, 'without them it can start');
   close(players);
 });
 
@@ -407,7 +606,7 @@ test('the host can stop it: most lines wins, and before the first number nothing
   const { players, code } = await started(2, { starter: 'first' });
   assert.ok((await players[0].emit('bingo:end')).ok);
   await until(() => players.every((p) => p.state.status === 'lobby'));
-  assert.ok((await players[0].emit('bingo:start')).ok);
+  await start(players);
   await until(() => players.every((p) => p.state.match?.phase === 'choose'));
   const { match } = app.games.bingo.rooms.rooms.get(code);
   match.grids[players[1].id] = ALL;
@@ -425,7 +624,7 @@ test('the host can stop it: most lines wins, and before the first number nothing
   assert.equal(lines[players[1].id], 1);
   assert.ok(result.winnerIds.includes(players[1].id));
   await app.games.bingo.rooms.settled();
-  assert.equal((await api('/bingo/history', { token: players[0].token })).body.matches.length, 1, 'the match without a number is not in the history');
+  assert.equal((await api('/stats', { token: players[0].token })).body.games.bingo.played, 1, 'the match without a number doesn’t count');
   close(players);
 });
 
@@ -434,28 +633,29 @@ test('a new name shows up at the table, and a deleted account can’t block the 
   const name = `new_${Math.random().toString(36).slice(2, 8)}`;
   assert.equal((await api('/me', { token: players[1].token, method: 'PUT', body: { username: name } })).status, 200);
   await until(() => players[0].state.players[1].username === name);
+  await getReady(players);
   await app.store.sql.query('DELETE FROM users WHERE id = $1', [players[2].id]);
-  assert.match((await players[0].emit('bingo:start')).error, /that account was deleted/);
-  assert.ok((await players[0].emit('bingo:start')).ok);
+  assert.match((await players[0].emit('bingo:start', { mode: 'standard' })).error, /that account was deleted/);
+  assert.ok((await players[0].emit('bingo:start', { mode: 'standard' })).ok);
   await until(() => players[0].state.match);
-  assert.deepEqual(Object.values(players[0].state.match.names), [players[0].username, name]);
+  assert.deepEqual(players[0].state.match.names, { [players[0].id]: players[0].username, [players[1].id]: name });
   close(players);
 });
 
 test('trouble with the database never stops a match', async () => {
   const { players } = await started(2);
-  const { matches } = app.games.bingo.rooms;
-  const { saveRound, saveRoom } = matches;
+  const { saved } = app.games.bingo.rooms;
+  const { add, saveRoom } = saved;
   const { error } = console;
   console.error = () => {};
-  matches.saveRound = async () => { throw new Error('the database is away'); };
-  matches.saveRoom = matches.saveRound;
+  saved.add = async () => { throw new Error('the database is away'); };
+  saved.saveRoom = saved.add;
   try {
     await playOut(players);
     assert.equal(players[0].state.match.result.reason, 'bingo');
     await app.games.bingo.rooms.settled();
   } finally {
-    Object.assign(matches, { saveRound, saveRoom });
+    Object.assign(saved, { add, saveRoom });
     console.error = error;
   }
   close(players);
@@ -488,7 +688,7 @@ test('a match in progress survives a server restart, with every sheet and mark',
       await until(() => caller(players));
       const p = caller(players);
       await p.emit('bingo:call', { number: free(p)[0], turn: p.state.match.turn });
-      await until(() => players[0].state.match.called.length === i + 1 && players[0].state.match.phase === 'choose');
+      await until(() => players.every((q) => q.state.match.called.length === i + 1 && q.state.match.phase === 'choose')); // on every phone: they are all read below
     }
     const was = players.map((p) => p.state.match);
     close(players);
@@ -510,6 +710,7 @@ test('a match in progress survives a server restart, with every sheet and mark',
     await new Promise((r) => setTimeout(r, 260));
     await app.close();
   } finally {
+    if (app !== oldApp) await app.close().catch(() => {}); // after a mistake it is still open, and the run would never end
     [app, base] = [oldApp, oldBase];
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

@@ -17,6 +17,22 @@ services:
         fromDatabase:
           name: raja-rani-db
           property: connectionString
+      # Optional, see "Google sign-in and emails" in the README. Leave them empty to switch them on later.
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: FIREBASE_API_KEY
+        sync: false
+      # Optional: the players who may manage the cricketers and add WWE cards for everyone, with commas between them.
+      - key: ADMIN_USERS
+        sync: false
+      # An address people can write to. Both app stores ask for one.
+      - key: CONTACT_EMAIL
+        sync: false
+      # Optional, see "Voice chat" in the README: only browsers on strict networks need it.
+      - key: CLOUDFLARE_TURN_KEY_ID
+        sync: false
+      - key: CLOUDFLARE_TURN_API_TOKEN
+        sync: false
 databases:
   - name: raja-rani-db
     region: singapore
